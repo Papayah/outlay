@@ -742,7 +742,7 @@ fn watch_once_n_turns_on_a_lone_panel_that_is_off() {
     assert!(ok, "{stderr}");
     assert_eq!(
         stderr,
-        "No profile fits. Only eDP-1 is connected: turning it on.\n"
+        "kanshi switches profiles on Wayland. Only eDP-1 is connected: turning it on.\n"
     );
     assert_eq!(
         stdout,
