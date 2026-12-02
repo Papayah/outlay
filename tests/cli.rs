@@ -697,6 +697,81 @@ fn restore_applies_a_capture_at_once() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Runs `outlay restore` with a cleared environment: no display, no kanshi socket.
+fn restore_bare(args: &[&str], stdin: &str) -> (bool, String) {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_outlay"))
+        .args(args)
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", "")
+        .env("HOME", "/nonexistent/outlay-test-home")
+        .env("XDG_CONFIG_HOME", "/nonexistent/outlay-test-config")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run outlay");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.stdout.is_empty());
+    (out.status.success(), String::from_utf8(out.stderr).unwrap())
+}
+
+#[test]
+fn restore_puts_the_kanshi_config_back_first() {
+    let dir = std::env::temp_dir().join(format!("outlay-cli-kanshi-undo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("config");
+    let backup = dir.join("kanshi's backup");
+    let old = "profile desk {\n\toutput eDP-1 enable\n}\n";
+    std::fs::write(&file, "profile desk {\n\toutput eDP-1 disable\n}\n").unwrap();
+    std::fs::write(&backup, old).unwrap();
+    let demo = std::fs::read_to_string(wayland_fixture("demo")).unwrap();
+    let moved = demo.replace("\"x\": 2480", "\"x\": 2000");
+    let args = [
+        "--from-file",
+        &wayland_fixture("demo"),
+        "restore",
+        "--kanshi-undo",
+        file.to_str().unwrap(),
+        backup.to_str().unwrap(),
+        "-",
+    ];
+
+    let (ok, stderr) = restore_bare(&args, &moved);
+    assert!(ok, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), old, "kept");
+
+    // Without the copy the config stays as it is, but the layout still comes back.
+    std::fs::remove_file(&backup).unwrap();
+    std::fs::write(&file, "changed").unwrap();
+    let (ok, stderr) = restore_bare(&args, &moved);
+    assert!(!ok);
+    assert!(
+        stderr.starts_with("could not read ")
+            && stderr.contains("so ")
+            && stderr.ends_with("outlay: the layout is back, but kanshi's config is not\n"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed");
+
+    // The config comes back even when no display can be opened.
+    std::fs::write(&backup, old).unwrap();
+    let (ok, stderr) = restore_bare(&args[2..], &moved);
+    assert!(!ok, "no display");
+    assert!(!stderr.is_empty());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn watch_once_n_prints_the_decision_and_the_command() {
     let dir = layouts("watch-once", &[]);

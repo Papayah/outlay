@@ -944,3 +944,14 @@ Each entry: symptom → cause → the fix that worked. Append new ones; keep ent
   test (`WAYLAND_DEBUG=1 kanshi 2> kanshi-debug.log`), and only then start `outlay.service`.
   `grep -E 'set_mode|set_custom_mode' kanshi-debug.log` shows the modes it sent. Undo it in the
   same order with a plain kanshi.
+
+## A socket test fails only under the full `cargo test`
+
+- **Symptom:** a test that binds a Unix listener, drops it and expects `ConnectionRefused`
+  (`kanshictl::tests::no_socket_is_not_running`) passes alone and fails now and then in the full
+  run: the connect goes through.
+- **Cause:** another test thread forked a child (`Command::spawn`) while the listener was open.
+  The child holds a copy of the socket until its exec closes it (`CLOEXEC`), so for that moment
+  the socket still listens.
+- **Fix:** retry the connect for a while until it is refused; never assume a dropped listener is
+  dead at once in a test binary that spawns processes.

@@ -409,6 +409,7 @@ impl<'a> Session<'a> {
                     wayland::revert_script(
                         &program.unwrap_or_else(|| PathBuf::from("outlay")),
                         &before,
+                        None,
                     )
                 }
             };

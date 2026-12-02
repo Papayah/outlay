@@ -27,8 +27,15 @@ fn run(cli: Cli) -> Result<()> {
         return print_stdout(&String::from_utf8_lossy(&out));
     }
     // Before the config: a broken config file must not block a revert.
-    if let Some(Command::Restore { capture }) = &cli.command {
-        return restore::restore(&cli, capture);
+    if let Some(Command::Restore {
+        capture,
+        kanshi_undo,
+    }) = &cli.command
+    {
+        let undo = kanshi_undo
+            .as_deref()
+            .map(|paths| (paths[0].as_path(), paths[1].as_path()));
+        return restore::restore(&cli, capture, undo);
     }
     let config = Config::load()?;
     if let Some(Command::Keys) = &cli.command {

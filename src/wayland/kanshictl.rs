@@ -10,9 +10,17 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
+
+use crate::backend::Backend;
+use crate::files::write_atomic;
+use crate::model::Snapshot;
+
+/// How often [`settle`] reads the displays back.
+const SETTLE_STEP: Duration = Duration::from_millis(100);
 
 /// How long kanshi may take to say which profile it applied: it answers at once.
 const STATUS_TIMEOUT: Duration = Duration::from_millis(500);
@@ -144,6 +152,37 @@ impl KanshiCtl for KanshiSocket {
     }
 }
 
+/// Puts kanshi's config back as it was (`old`, the bytes from before outlay wrote it) and has
+/// kanshi read it again. A failed reload is an error, but the file is back by then.
+pub fn put_back(ctl: &dyn KanshiCtl, file: &Path, old: &str) -> Result<()> {
+    write_atomic(file, old, 0o644)
+        .with_context(|| format!("could not put {} back", file.display()))?;
+    ctl.reload()
+        .with_context(|| format!("{} is back, but kanshi did not reload it", file.display()))
+}
+
+/// Reads the displays back until `done` holds for them or `timeout` has passed, every 100 ms: a
+/// compositor may report a layout kanshi asked for a moment after kanshi said it took. Returns
+/// the last state read and whether `done` held for it. A zero timeout reads once.
+pub fn settle(
+    backend: &dyn Backend,
+    timeout: Duration,
+    done: &dyn Fn(&Snapshot) -> bool,
+) -> Result<(Snapshot, bool)> {
+    let start = Instant::now();
+    loop {
+        let snapshot = backend.requery()?;
+        if done(&snapshot) {
+            return Ok((snapshot, true));
+        }
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Ok((snapshot, false));
+        }
+        std::thread::sleep(left.min(SETTLE_STEP));
+    }
+}
+
 /// Reads one message: everything up to the NUL byte that ends it.
 fn read_message(stream: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut message = Vec::new();
@@ -257,11 +296,21 @@ mod tests {
         let kanshi = KanshiSocket::new(dir.join("fr.emersion.kanshi.wayland-1"));
         assert!(matches!(kanshi.status(), Err(CtlError::NotRunning)));
 
-        // A socket file that nobody listens on any more.
+        // A socket file that nobody listens on any more. A test that forks a child while the
+        // listener is open hands the child a copy until its exec closes it, and meanwhile a
+        // connect goes through; so try for a while.
         let path = dir.join("stale");
         drop(UnixListener::bind(&path).unwrap());
         let kanshi = KanshiSocket::new(path);
-        assert!(matches!(kanshi.reload(), Err(CtlError::NotRunning)));
+        let mut last = None;
+        for _ in 0..50 {
+            match kanshi.reload() {
+                Err(CtlError::NotRunning) => return,
+                other => last = Some(other),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("a stale socket is not running: {last:?}");
     }
 
     #[test]
@@ -274,6 +323,97 @@ mod tests {
         let err = kanshi.status().unwrap_err();
         drop(listener);
         assert!(matches!(err, CtlError::Io(_)), "{err:?}");
+    }
+
+    /// A kanshi that notes what its config file held at each reload.
+    #[derive(Debug)]
+    struct Recorder {
+        file: PathBuf,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl KanshiCtl for Recorder {
+        fn status(&self) -> Result<Status, CtlError> {
+            Ok(Status::default())
+        }
+
+        fn reload(&self) -> Result<(), CtlError> {
+            let text = std::fs::read_to_string(&self.file)?;
+            self.seen.lock().unwrap().push(text);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn put_back_writes_then_reloads() {
+        let dir = scratch("put-back");
+        let file = dir.join("config");
+        std::fs::write(&file, "profile new {\n\toutput DP-1 disable\n}\n").unwrap();
+        let kanshi = Recorder {
+            file: file.clone(),
+            seen: Default::default(),
+        };
+        let old = "profile old {\n\toutput DP-1 enable\n}\n";
+        put_back(&kanshi, &file, old).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+        assert_eq!(
+            *kanshi.seen.lock().unwrap(),
+            [old],
+            "reloaded once, after the write"
+        );
+
+        // A kanshi that does not run: the file is back all the same.
+        std::fs::write(&file, "changed").unwrap();
+        let gone = KanshiSocket::new(dir.join("no-socket"));
+        let err = put_back(&gone, &file, old).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+        assert!(
+            format!("{err:#}").ends_with("did not reload it: kanshi is not running"),
+            "{err:#}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A backend that counts its reads and never settles.
+    struct Counting {
+        inner: crate::backend::FixtureBackend,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Backend for Counting {
+        fn query(&self) -> Result<Snapshot> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.query()
+        }
+
+        fn apply(&self, plan: &crate::backend::Plan) -> Result<crate::backend::ApplyOutcome> {
+            self.inner.apply(plan)
+        }
+
+        fn dump(&self) -> Result<String> {
+            self.inner.dump()
+        }
+    }
+
+    #[test]
+    fn settle_reads_once_with_a_zero_timeout() {
+        let backend = Counting {
+            inner: crate::backend::FixtureBackend::demo_wayland(),
+            reads: Default::default(),
+        };
+        let reads = || backend.reads.load(std::sync::atomic::Ordering::SeqCst);
+        let (snapshot, done) = settle(&backend, Duration::ZERO, &|_| false).unwrap();
+        assert!(!done);
+        assert_eq!(reads(), 1);
+        assert_eq!(snapshot, backend.inner.query().unwrap());
+
+        let (_, done) = settle(&backend, Duration::from_secs(5), &|_| true).unwrap();
+        assert!(done, "settled at the first read");
+        assert_eq!(reads(), 2);
+
+        let (_, done) = settle(&backend, Duration::from_millis(250), &|_| false).unwrap();
+        assert!(!done);
+        assert!((3..=6).contains(&(reads() - 2)), "{} reads", reads() - 2);
     }
 
     #[test]
