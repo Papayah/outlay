@@ -212,7 +212,11 @@ fn revert_sh_restores_the_layout_from_before() {
     let before = connect(&sway).query().unwrap();
     let script = sway.runtime.join("revert.sh");
     let program = std::path::Path::new(env!("CARGO_BIN_EXE_outlay"));
-    std::fs::write(&script, outlay::wayland::revert_script(program, &before)).unwrap();
+    std::fs::write(
+        &script,
+        outlay::wayland::revert_script(program, &before, None),
+    )
+    .unwrap();
 
     sway.swaymsg(&[
         "output",
@@ -591,7 +595,11 @@ fn hanging_up_first_lets_revert_sh_turn_a_custom_mode_head_back_on() {
     let before = backend.query().unwrap();
     let script = sway.runtime.join("revert.sh");
     let program = std::path::Path::new(env!("CARGO_BIN_EXE_outlay"));
-    std::fs::write(&script, outlay::wayland::revert_script(program, &before)).unwrap();
+    std::fs::write(
+        &script,
+        outlay::wayland::revert_script(program, &before, None),
+    )
+    .unwrap();
     // The editor turns HEADLESS-2 off and still holds its virtual mode.
     assert!(
         backend

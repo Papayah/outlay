@@ -107,7 +107,8 @@ cargo test
   `src/wm.rs`: the keyboard focus over the i3/sway IPC socket, put back after each change to
   the screens.
 - `src/profile.rs`: `outlay apply` and `outlay save`; the apply reuses the editor's `Session`.
-  `src/restore.rs`: the hidden `outlay restore` a Wayland `revert.sh` runs. `src/watch.rs`:
+  `src/restore.rs`: the hidden `outlay restore` a Wayland `revert.sh` runs (with
+  `--kanshi-undo FILE BACKUP` it first puts kanshi's config back and reloads it). `src/watch.rs`:
   `outlay watch`, the service that applies the first fitting profile when displays change
   (`decide` is pure; `Watch::step` is one round), with the panel fail-safe. On live X11 it
   waits for RandR events (`src/xrandr/events.rs`, `x11rb` without libxcb).

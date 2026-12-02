@@ -107,6 +107,9 @@ pub enum Command {
     Restore {
         /// A capture file, or - for stdin
         capture: String,
+        /// First write BACKUP's bytes to kanshi's config FILE and have kanshi reload it
+        #[arg(long, num_args = 2, value_names = ["FILE", "BACKUP"])]
+        kanshi_undo: Option<Vec<PathBuf>>,
     },
 }
 
