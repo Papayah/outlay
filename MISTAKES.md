@@ -1009,3 +1009,21 @@ Each entry: symptom → cause → the fix that worked. Append new ones; keep ent
   unlinking the old socket first, so the newest one owns it; the older one keeps applying its
   own profiles on hotplugs.
 - **Fix:** `pgrep -a kanshi` and stop the ones you do not mean before a live check.
+
+## Hyprland answers `succeeded` and keeps the old layout, whoever asks
+
+- **Symptom:** an apply through kanshi, a direct apply with kanshi stopped, and even
+  `wlr-randr` all get `succeeded`, and `hyprctl -j monitors` shows the old transform; Hyprland's
+  log has no line of its own about it.
+- **Cause:** not outlay's and not kanshi's: Hyprland (0.57.2) answers `succeeded` once its rule
+  reload ran (`ensureMonitorStatus` → `stateReloaded`), whether or not the monitor changed. Why it
+  kept the monitor was not found (a modeset failing with `atomic drm request: failed to commit:
+  Invalid argument` came with it; details in the maintainer's notes).
+- **Fix:** tell the layers apart before changing outlay. `WAYLAND_DEBUG=1 kanshi 2> FILE` shows
+  what kanshi sends (`set_transform`, `succeeded`); `wlr-randr --output NAME --transform 270`
+  with kanshi stopped tests the protocol alone; `hyprctl eval 'hl.monitor({ … })'` tests
+  Hyprland without any client (set it back to the live values afterwards, it stays until
+  `hyprctl reload`). Hyprland's own debug log only starts at login, with
+  `hl.config({ debug = { disable_logs = false } })` in its config; setting it at run time logs
+  nothing.
+
