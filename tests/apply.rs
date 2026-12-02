@@ -17,6 +17,7 @@ use outlay::model::Snapshot;
 use outlay::model::{Reflection, Rotation, Scaling};
 use outlay::tui::app::{App, ApplyRequest, Effect, Message, Options, UiMode, WATCH_INTERVAL};
 use outlay::tui::session::{Input, Session, Settings};
+use outlay::wayland::kanshictl::{CtlError, KanshiCtl, Status};
 use outlay::wm::{Focus, Wm};
 use outlay::xrandr::command;
 use ratatui::crossterm::event::Event;
@@ -45,7 +46,8 @@ enum Next {
 /// A backend that records every plan, counts full probes and re-queries, and misbehaves on
 /// request.
 struct Fake {
-    inner: FixtureBackend,
+    /// Shared, so a fake kanshi can change the displays as the compositor would.
+    inner: Arc<FixtureBackend>,
     next: Mutex<VecDeque<Next>>,
     /// What `test` answers, in turn; `Untested` once they run out.
     verdicts: Mutex<VecDeque<Verdict>>,
@@ -61,7 +63,7 @@ struct Fake {
 impl Fake {
     fn new(inner: FixtureBackend) -> Self {
         Self {
-            inner,
+            inner: Arc::new(inner),
             next: Mutex::new(VecDeque::new()),
             verdicts: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
@@ -195,6 +197,64 @@ impl Backend for Fake {
 
     fn dump(&self) -> Result<String> {
         self.inner.dump()
+    }
+}
+
+/// kanshi's control socket: which profile it has applied, how often it was asked to reload,
+/// and failures on request.
+#[derive(Debug, Default)]
+struct FakeKanshi {
+    current: Mutex<Option<String>>,
+    reloads: Mutex<usize>,
+    /// kanshi does not run: every request fails as with no socket.
+    down: bool,
+    /// The error kanshi answers a reload with.
+    refuse: Option<&'static str>,
+}
+
+impl FakeKanshi {
+    fn holding(profile: &str) -> Arc<Self> {
+        Arc::new(Self {
+            current: Mutex::new(Some(profile.to_owned())),
+            ..Self::default()
+        })
+    }
+
+    fn reloads(&self) -> usize {
+        *self.reloads.lock().unwrap()
+    }
+}
+
+impl KanshiCtl for FakeKanshi {
+    fn status(&self) -> Result<Status, CtlError> {
+        if self.down {
+            return Err(CtlError::NotRunning);
+        }
+        Ok(Status {
+            current: self.current.lock().unwrap().clone(),
+            pending: None,
+        })
+    }
+
+    fn reload(&self) -> Result<(), CtlError> {
+        if self.down {
+            return Err(CtlError::NotRunning);
+        }
+        *self.reloads.lock().unwrap() += 1;
+        match self.refuse {
+            Some(name) => Err(CtlError::Refused(name.to_owned())),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Settings with `kanshi` as kanshi's control socket; the session does not offer to apply
+/// through it.
+fn with_kanshi(kanshi: &Arc<FakeKanshi>) -> Settings {
+    Settings {
+        kanshi: Some(Arc::clone(kanshi) as Arc<dyn KanshiCtl>),
+        ask_kanshi: false,
+        ..Settings::default()
     }
 }
 
@@ -1568,4 +1628,88 @@ fn a_report_prints_its_lines_and_fails_with_its_title() {
          Run ~/.local/state/outlay/revert.sh to restore it.\n"
     );
     assert_eq!(err.to_string(), "revert failed");
+}
+
+/// The report of a Wayland apply the compositor took and ignored: eDP-1's scale 150% and its
+/// move to 2240 did not happen.
+const IGNORED: &str = "Apply failed: The layout did not come out as asked: |   eDP-1 is at 200% \
+                       instead of 150%. |   eDP-1 is at 1440x900+2480+1440 instead of \
+                       1920x1200+2240+1440. | Nothing changed.";
+
+#[test]
+fn an_ignored_wayland_apply_names_kanshis_profile() {
+    let kanshi = FakeKanshi::holding("home");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let mut rig = Rig::new(&backend, with_kanshi(&kanshi));
+    rig.press("1<lt><lt>a<Enter>");
+    let holds = "kanshi's profile `home` holds these displays: kanshi set them first, and the \
+                 compositor keeps the first program's settings (Hyprland does).";
+    assert_eq!(
+        rig.message(),
+        format!(
+            "{IGNORED} | {holds} | Save the layout into `home` (w), then run `kanshictl reload` \
+             to let kanshi apply it."
+        )
+    );
+    assert_eq!(kanshi.reloads(), 0, "outlay only says so");
+    assert!(!rig.session.awaiting_answer());
+
+    // The editor holds another profile: kanshi switches to it.
+    let backend = Fake::wayland().then(Next::Ignores);
+    let mut rig = Rig::new(&backend, with_kanshi(&kanshi));
+    rig.session.app.profile = Some("nomad".to_owned());
+    rig.press("1<lt><lt>a<Enter>");
+    assert_eq!(
+        rig.message(),
+        format!("{IGNORED} | {holds} | Run `kanshictl switch nomad` to let kanshi apply it.")
+    );
+
+    // The profile kanshi holds: a switch to it does nothing, a reload applies it again.
+    let backend = Fake::wayland().then(Next::Ignores);
+    let mut rig = Rig::new(&backend, with_kanshi(&kanshi));
+    rig.session.app.profile = Some("home".to_owned());
+    rig.press("1<lt><lt>a<Enter>");
+    assert_eq!(
+        rig.message(),
+        format!(
+            "{IGNORED} | {holds} | Run `kanshictl reload` to let kanshi apply `home` as saved."
+        )
+    );
+    assert_eq!(kanshi.reloads(), 0);
+}
+
+#[test]
+fn an_ignored_wayland_apply_without_kanshi_reads_as_before() {
+    // No kanshi socket, kanshi not running, and kanshi with no profile applied.
+    let idle = Arc::new(FakeKanshi::default());
+    let down = Arc::new(FakeKanshi {
+        down: true,
+        ..FakeKanshi::default()
+    });
+    for settings in [Settings::default(), with_kanshi(&down), with_kanshi(&idle)] {
+        let backend = Fake::wayland().then(Next::Ignores);
+        let mut rig = Rig::new(&backend, settings);
+        rig.press("1<lt><lt>a<Enter>");
+        assert_eq!(rig.message(), IGNORED);
+    }
+    assert_eq!(idle.reloads() + down.reloads(), 0);
+
+    // A failed run is the compositor's answer, not kanshi's doing.
+    let kanshi = FakeKanshi::holding("home");
+    let backend = Fake::wayland().then(Next::Fails {
+        stderr: "The compositor refused the configuration.\n",
+        changes: false,
+    });
+    let mut rig = Rig::new(&backend, with_kanshi(&kanshi));
+    rig.press("1<lt><lt>a<Enter>");
+    let message = rig.message();
+    assert!(message.ends_with("Nothing changed."), "{message}");
+    assert!(!message.contains("kanshi"), "{message}");
+
+    // On X11 there is no kanshi to name.
+    let backend = Fake::demo().then(Next::Ignores);
+    let mut rig = Rig::new(&backend, with_kanshi(&kanshi));
+    rig.press("3<A-l>a<Enter>");
+    let message = rig.message();
+    assert!(message.ends_with("Nothing changed."), "{message}");
 }

@@ -1,6 +1,7 @@
 //! Command-line interface.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -11,6 +12,7 @@ use crate::config::Config;
 use crate::tui::app::{Options, WATCH_INTERVAL};
 use crate::tui::session::{Settings, default_revert_file};
 use crate::tui::theme::Theme;
+use crate::wayland::kanshictl::{KanshiCtl, KanshiSocket};
 use crate::wm::Wm;
 
 #[derive(Debug, Parser)]
@@ -176,6 +178,12 @@ impl Cli {
             kanshi_config: self.kanshi_config(config),
             restore_program: Some(restore_program()),
             wm: Wm::from_env(&|name| std::env::var(name).ok()),
+            // kanshi runs for the live session only; `confine` drops it for a dry run.
+            kanshi: live
+                .then(|| KanshiSocket::from_env(&|name| std::env::var(name).ok()))
+                .flatten()
+                .map(|socket| Arc::new(socket) as Arc<dyn KanshiCtl>),
+            ..Settings::default()
         };
         Ok((options, settings))
     }

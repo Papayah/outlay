@@ -108,6 +108,12 @@ pub(crate) fn carry_out(
     settings: Settings,
     signal: Arc<AtomicBool>,
 ) -> Result<()> {
+    // `outlay apply` only says when kanshi's profile holds the displays; it does not offer to
+    // go through it.
+    let settings = Settings {
+        ask_kanshi: false,
+        ..settings
+    };
     let seconds = settings.revert_seconds;
     let mut session = Session::new(app, backend, settings, signal);
     let layout = session.app.layout.clone();

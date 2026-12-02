@@ -94,7 +94,9 @@ cargo test
 - `src/wayland/`: `capture.rs` (the `wlr-randr --json` capture ↔ `Snapshot`, `dump`, the
   Wayland `revert.sh`), `client.rs` (`WlrBackend`, the `zwlr_output_manager_v1` client, and
   `hang_up` for the panic hook), `command.rs` (`Plan` → the equivalent `wlr-randr` command),
-  `kanshi.rs` (kanshi config reader and block writer that keeps every other byte).
+  `kanshi.rs` (kanshi config reader and block writer that keeps every other byte, and
+  `Block::holds`, kanshi's rule for the profile that fits), `kanshictl.rs` (kanshi's varlink
+  control socket: `Status` and `Reload`, behind the `KanshiCtl` trait).
 - `src/model/`: snapshot types (with `Caps` and `Kind`, X11 or Wayland), geometry, the layout
   and its stick links, movement, validation, undo history, `profile.rs` (the neutral profile spec: targets by name, description glob or
   `*`, matched onto a snapshot, → layout with remap) and `orientation.rs` (rotation and
@@ -122,7 +124,7 @@ cargo test
   `tests/commands.rs` the golden apply/revert/script commands, `tests/tui.rs` key sequences
   and insta screen snapshots (`tests/snapshots/`; review `.snap.new` files before renaming them),
   `tests/apply.rs` the apply flow with a fake backend, clock and signal flag (and the focus,
-  with the fake i3 IPC socket in `tests/common/wm.rs`),
+  with the fake i3 IPC socket in `tests/common/wm.rs`; kanshi with `FakeKanshi`),
   `tests/profiles.rs` the user's scripts (copied into `tests/fixtures/screenlayout/`) on the
   fixtures, the remap, the round trip, and `w`/`e` through the session with temporary dirs,
   `tests/install.rs` `install.sh` piped into `sh -s --` against a `file://` fake release, with a
