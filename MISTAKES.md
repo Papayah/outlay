@@ -914,8 +914,12 @@ Each entry: symptom → cause → the fix that worked. Append new ones; keep ent
   (`COutputManagementProtocol::getOutputStateFor` in `src/protocols/OutputManagement.cpp`, read by
   `CMonitorRuleManager::get`). kanshi binds at login, so its `output eDP-1 disable` beats every
   later client while it runs.
-- **Fix:** give kanshi a profile for each set of displays. To test what another client sends,
-  stop kanshi first. A sparse clone reads the source quickly:
+- **Fix:** since plan clock-77bc the editor notices it (the apply went through, nothing changed,
+  `kanshictl status` names a profile that holds the displays) and offers to apply through kanshi:
+  it saves the layout into that profile, runs `kanshictl reload`, and puts the config back if the
+  countdown runs out. `outlay apply <profile>` and `outlay watch` only name kanshi; for them give
+  kanshi a profile for each set of displays (`kanshictl switch NAME`). To test what another
+  client sends, stop kanshi first. A sparse clone reads the source quickly:
   `git clone --depth 1 --filter=blob:none --sparse -b v0.57.2 https://github.com/hyprwm/Hyprland.git`
   then `git sparse-checkout set src/protocols src/config`.
 
@@ -955,3 +959,53 @@ Each entry: symptom → cause → the fix that worked. Append new ones; keep ent
   the socket still listens.
 - **Fix:** retry the connect for a while until it is refused; never assume a dropped listener is
   dead at once in a test binary that spawns processes.
+
+## `kanshictl reload` applies the first matching profile, not the current one
+
+- **Symptom:** after a reload kanshi applies another profile than the one `kanshictl status`
+  named before, and the layout saved into the current profile never shows.
+- **Cause:** a reload forgets the current profile and runs the normal match (`main.c`,
+  `reload_config`): the first block in the file whose outputs fit the connected heads wins,
+  including a block with `...output` that fits anything.
+- **Fix:** the editor checks the order before it writes ("kanshi would pick `OTHER` after a
+  reload") and undoes the change when kanshi applies another profile. By hand: move the profile
+  above the catch-all blocks, or use `kanshictl switch NAME`.
+
+## kanshi numbers anonymous profiles anew on every reload
+
+- **Symptom:** `kanshictl status` says `<anonymous profile 3>`; after a reload the same block is
+  `<anonymous profile 5>`, so a name read before the reload matches nothing after it.
+- **Cause:** kanshi names a `profile { … }` without a name from a counter that keeps counting
+  across reloads.
+- **Fix:** give the block a name (`profile desk { … }`). outlay refuses to apply through an
+  anonymous profile and says why.
+
+## A refused `kanshictl reload` leaves kanshi with no current profile
+
+- **Symptom:** after a reload that answers `fr.emersion.kanshi.ProfileNotMatched`,
+  `kanshictl status` names no current profile, although the heads still show the old layout.
+- **Cause:** kanshi drops its current profile before it matches the new config; when nothing
+  matches it keeps the heads as they are but has no profile any more
+  (`kanshi_socket_reads_status_and_a_broken_config_is_refused` in `tests/wayland_live.rs`).
+- **Fix:** put a config that matches back and reload again; outlay does that when it undoes an
+  apply through kanshi.
+
+## A revert through kanshi leaves the scale and transform as they were
+
+- **Symptom:** the countdown runs out after an apply through kanshi; the config is back and
+  kanshi reloaded it, but a display keeps the new scale or rotation ("The revert did not
+  restore everything").
+- **Cause:** kanshi sets only what a profile names. A hand-written `output X enable position …`
+  without `scale` or `transform` leaves those alone, and on Hyprland the direct restore after it
+  is ignored too.
+- **Fix:** name `mode`, `scale` and `transform` in the profile (a block saved with `w` has them),
+  or run `revert.sh` after stopping kanshi. The live test uses such a full profile (`DESK_FULL`).
+
+## `kanshictl` talks to the kanshi that started last
+
+- **Symptom:** a second kanshi (a test one, or the popup's `setsid -f kanshi`) runs, and
+  `kanshictl status` or a reload answers for a config you did not expect.
+- **Cause:** every kanshi binds `$XDG_RUNTIME_DIR/fr.emersion.kanshi.$WAYLAND_DISPLAY`,
+  unlinking the old socket first, so the newest one owns it; the older one keeps applying its
+  own profiles on hotplugs.
+- **Fix:** `pgrep -a kanshi` and stop the ones you do not mean before a live check.

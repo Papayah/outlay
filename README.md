@@ -269,7 +269,7 @@ Saving rewrites only that profile's `output` lines, under the criteria you wrote
 the file stays byte for byte, comments and `exec` lines inside the block too. A display the
 profile did not name yet gets its description, so the profile follows the monitor to any port;
 built-in panels, and displays that do not report a make, model and serial of their own, go by
-name. outlay shows the diff and asks before it writes. It never reloads kanshi: run
+name. outlay shows the diff and asks before it writes. `w` never reloads kanshi: run
 `kanshictl reload` afterwards.
 
 ### How long a change lasts
@@ -282,8 +282,14 @@ A layout outlay applies is the compositor's state until something replaces it:
 - **Hyprland** ties it to the client that made it. outlay disconnects when it exits, and Hyprland
   drops the change at its next config reload or hotplug. To keep a layout there, save it as a
   kanshi profile (kanshi stays connected) or write it into Hyprland's config. While kanshi runs,
-  the layout it applied wins over outlay's for the displays it set: outlay then reports that the
-  layout did not come out as asked.
+  the layout it applied wins over outlay's for the displays it set. The editor then offers to
+  apply through kanshi: it shows the diff of kanshi's config, saves the layout into kanshi's
+  current profile, runs `kanshictl reload`, and starts the usual countdown. Without a
+  confirmation it puts the config back byte for byte and reloads kanshi again (`revert.sh` does
+  the same). kanshi sets only what a profile names, so give the profile a `scale` and a
+  `transform` if a revert should put those back; a profile outlay saved has them.
+  `outlay apply <profile>` does not ask: it names kanshi's profile and suggests
+  `kanshictl switch`.
 - **kanshi** keeps the profile it applied while the same displays stay connected, so it lets an
   outlay apply stand, countdown included. It applies its profile again when a display is plugged
   in or out, and on `kanshictl reload`. To keep a layout across hotplugs, save it with `w` and

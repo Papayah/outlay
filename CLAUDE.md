@@ -33,8 +33,9 @@ cargo test
   and checks the rendered screen; the way to test the event loop, signals and the apply flow.
 - `OUTLAY_TEST_SWAY=$(command -v sway) cargo test --test wayland_live`: the Wayland backend
   against headless sway (no window, a private runtime dir). Without the variable these tests
-  print "skipped" and pass. `OUTLAY_TEST_KANSHI=$(command -v kanshi)` adds the kanshi interplay
-  test.
+  print "skipped" and pass. `OUTLAY_TEST_KANSHI=$(command -v kanshi)` adds the kanshi tests:
+  the interplay, the control socket, and the editor's apply through kanshi (a deaf backend
+  stands in for Hyprland, which keeps the first client's settings).
 - `OUTLAY_TEST_XVFB=$(command -v Xvfb) cargo test --test x11_events -- --nocapture`: the RandR
   events of `outlay watch` from Xvfb (no window). Without the variable the test prints
   "skipped" and passes.
@@ -114,7 +115,8 @@ cargo test
   waits for RandR events (`src/xrandr/events.rs`, `x11rb` without libxcb).
 - `src/tui/`: the editor. `app.rs` holds the state and `handle_key` (pure: it returns effects),
   `session.rs` carries the effects out (test → apply → verify → countdown → keep/revert, hooks,
-  OSC 52, profiles) behind the `Backend` and `Input` traits, `mod.rs` owns the terminal, signals
+  OSC 52, profiles, and the apply through kanshi's profile when the compositor keeps kanshi's
+  settings) behind the `Backend` and `Input` traits, `mod.rs` owns the terminal, signals
   and panic hook, `keys.rs` the keymap table, `canvas.rs` the to-scale drawing and sticky
   viewport (also used by `outlay show`), `ui.rs` the screen composition.
 - `install.sh`: the `curl | sh` installer and updater. `.github/workflows/release.yml` builds the
