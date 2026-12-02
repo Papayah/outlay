@@ -10,7 +10,7 @@ use outlay::model::layout::Layout;
 use outlay::model::links::{Align, Side};
 use outlay::model::snap::SnapKind;
 use outlay::model::validate::{Severity, validate};
-use outlay::model::{Reflection, Rotation, Snapshot};
+use outlay::model::{Mode, ModeId, Reflection, Rotation, Snapshot};
 use outlay::xrandr::{command, parse_verbose};
 
 /// Builds a desk: [`load`] for X11, [`load_wl`] for Wayland. The scenarios that run on both use
@@ -633,5 +633,52 @@ fn turning_a_wayland_head_off_and_back_on_restores_it() {
     assert!(
         layout.outputs[dp3].scaling.is_identity(),
         "a new head starts at 100 %"
+    );
+}
+
+/// A desk whose DP-6 runs 1920x1080@60.00 while the layout asks 2560x1440@59.95.
+fn mode_mismatch_desk(wayland: bool) -> (Snapshot, Layout) {
+    let outs = [on("DP-6", 2560, 1440, 0, 0)];
+    let (mut snap, mut layout) = if wayland { load_wl(&outs) } else { load(&outs) };
+    let want = |id: ModeId| Mode {
+        id,
+        ..snap.outputs[0].modes[0].clone()
+    };
+    let (live, asked) = if wayland {
+        (
+            Mode::wayland(1920, 1080, 60000, false, false),
+            Mode::wayland(2560, 1440, 59950, false, false),
+        )
+    } else {
+        let mut live = want(ModeId::from_xid(0x1c3));
+        (live.width, live.height, live.refresh) = (1920, 1080, 60.0);
+        let mut asked = want(ModeId::from_xid(0x1cb));
+        (asked.width, asked.height, asked.refresh) = (2560, 1440, 59.95);
+        (live, asked)
+    };
+    snap.outputs[0].modes.push(live.clone());
+    snap.outputs[0].active.as_mut().unwrap().mode = live.id;
+    layout.outputs[0].mode = Some(asked);
+    (snap, layout)
+}
+
+#[test]
+fn a_wayland_mode_mismatch_names_sizes() {
+    let (snap, layout) = mode_mismatch_desk(true);
+    let found = layout.mismatches(&snap);
+    assert_eq!(
+        found[0],
+        "DP-6 runs 1920x1080@60.00 instead of 2560x1440@59.95."
+    );
+    assert!(found.iter().all(|l| !l.contains("mode 0x")), "{found:?}");
+}
+
+#[test]
+fn an_x11_mode_mismatch_keeps_the_hex_line() {
+    let (snap, layout) = mode_mismatch_desk(false);
+    let found = layout.mismatches(&snap);
+    assert_eq!(
+        found[0],
+        "DP-6 runs mode 0x1c3 instead of 0x1cb (2560x1440@59.95)."
     );
 }
