@@ -124,6 +124,16 @@ wlroots has served v4 since 0.17.
     configured keeps kanshi's state: outlay's apply gets `succeeded`, and the check after it
     reports the difference ("eDP-1 is off; it should be on"). The same override beats the
     monitor rules, which is how kanshi's mode pinned the panel rate.
+  - **Hyprland: the editor applies through kanshi (plan clock-77bc).** When a direct apply
+    succeeds, nothing changes, and `kanshictl status` names a current profile that holds the
+    displays, the editor asks, saves the layout into that profile, runs `kanshictl reload`
+    (a reload forgets the current profile and applies the first one that matches, kanshi
+    `main.c`), checks the result and runs the usual countdown. No confirmation puts the old
+    config bytes back and reloads again; `revert.sh` does the same through
+    `outlay restore --kanshi-undo FILE BACKUP`. `outlay apply <profile>` only names kanshi and
+    suggests `kanshictl switch`. kanshi sets only what a profile names, so a revert through an
+    old profile without `scale` or `transform` leaves those as the new layout set them; the
+    direct restore follows, which Hyprland ignores in turn.
 
 ### Crates
 
@@ -578,7 +588,9 @@ pub struct On {
       appended. Every other byte stays.
     - The write is atomic, after a diff and a confirmation, as for scripts. It goes into the file
       that holds the profile, even an `include`d one.
-    - The status line adds "Run `kanshictl reload` so kanshi uses it." outlay never runs it.
+    - The status line adds "Run `kanshictl reload` so kanshi uses it." `w` never runs it; only
+      the editor's apply through kanshi (see "Hyprland: the editor applies through kanshi")
+      reloads kanshi, after asking.
     - **Settled in W8:** a new profile appended to an existing config also asks first, with the
       diff, since the file changes. Comments, `exec` and `...output` lines inside a rewritten
       block stay; only its `output` directives are replaced or removed.
@@ -903,6 +915,7 @@ The unscheduled work (mirroring, VRR, custom modes, shikane, profiles on GNOME a
 | W2 changes an X11 golden | W2 | Fix the renderer, never the golden |
 | kanshi re-applies its profile during outlay's countdown | W8 (headless sway, with the user's OK to install it) | Document it; suggest pausing kanshi while editing |
 | Hyprland: `test` always succeeds, and changes are dropped after outlay exits | Documented in W9 | Recommend kanshi or `hyprland.lua` |
+| Hyprland keeps kanshi's settings over outlay's (first bound client wins) | clock-77bc (live on 0.57.2; the route against headless sway with a deaf backend) | The editor applies through kanshi's profile and reloads it, with the countdown and a config backup |
 
 ## After approval
 
