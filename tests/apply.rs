@@ -14,9 +14,12 @@ use common::wm::{FakeWm, GONE};
 use common::{ix, keys, unplugged};
 use outlay::backend::{ApplyOutcome, Backend, FixtureBackend, Plan, Verdict};
 use outlay::model::Snapshot;
+use outlay::model::layout::Layout;
 use outlay::model::{Reflection, Rotation, Scaling};
+use outlay::profile::apply_settings;
 use outlay::tui::app::{App, ApplyRequest, Effect, Message, Options, UiMode, WATCH_INTERVAL};
-use outlay::tui::session::{Input, Session, Settings};
+use outlay::tui::session::{Input, KANSHI_BACKUP, Session, Settings};
+use outlay::wayland::kanshi;
 use outlay::wayland::kanshictl::{CtlError, KanshiCtl, Status};
 use outlay::wm::{Focus, Wm};
 use outlay::xrandr::command;
@@ -202,7 +205,7 @@ impl Backend for Fake {
 
 /// kanshi's control socket: which profile it has applied, how often it was asked to reload,
 /// and failures on request.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct FakeKanshi {
     current: Mutex<Option<String>>,
     reloads: Mutex<usize>,
@@ -210,6 +213,24 @@ struct FakeKanshi {
     down: bool,
     /// The error kanshi answers a reload with.
     refuse: Option<&'static str>,
+    /// The config a reload reads and the displays it sets: like kanshi, it applies the first
+    /// profile that fits them. Unset, a reload changes nothing.
+    world: Option<(PathBuf, Arc<FixtureBackend>)>,
+    /// A reload goes through and changes nothing, as when the compositor keeps the settings of
+    /// a program that set the displays before this kanshi.
+    inert: bool,
+    /// A file whose text each reload notes in `seen`.
+    watch: Option<PathBuf>,
+    seen: Mutex<Vec<String>>,
+}
+
+impl std::fmt::Debug for FakeKanshi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeKanshi")
+            .field("current", &self.current)
+            .field("reloads", &self.reloads)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FakeKanshi {
@@ -241,10 +262,31 @@ impl KanshiCtl for FakeKanshi {
             return Err(CtlError::NotRunning);
         }
         *self.reloads.lock().unwrap() += 1;
-        match self.refuse {
-            Some(name) => Err(CtlError::Refused(name.to_owned())),
-            None => Ok(()),
+        if let Some(path) = &self.watch {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            self.seen.lock().unwrap().push(text);
         }
+        if let Some(name) = self.refuse {
+            return Err(CtlError::Refused(name.to_owned()));
+        }
+        let Some((config, backend)) = &self.world else {
+            return Ok(());
+        };
+        if self.inert {
+            return Ok(());
+        }
+        let config = kanshi::read(config)?;
+        let snap = backend.requery().unwrap();
+        let Some(block) = config.profiles.iter().find(|b| b.holds(&snap)) else {
+            return Err(CtlError::Refused(
+                "fr.emersion.kanshi.ProfileNotMatched".to_owned(),
+            ));
+        };
+        let remap = block.profile.default_remap(&snap);
+        let (layout, _) = block.profile.layout(&snap, &remap);
+        backend.apply(&Plan::whole(&layout)).unwrap();
+        *self.current.lock().unwrap() = Some(block.name.clone());
+        Ok(())
     }
 }
 
@@ -1712,4 +1754,468 @@ fn an_ignored_wayland_apply_without_kanshi_reads_as_before() {
     rig.press("3<A-l>a<Enter>");
     let message = rig.message();
     assert!(message.ends_with("Nothing changed."), "{message}");
+}
+
+// --- Through kanshi -------------------------------------------------------------------------
+
+/// A desk whose kanshi profile `home`, in a config in `scratch`, holds the Wayland demo's
+/// displays as they are, after the blocks in `earlier`. `kanshi` gets `home` as its current
+/// profile and the config and displays to reload. The settings ask before going through kanshi
+/// and write `revert.sh` into `scratch`.
+struct Desk {
+    kanshi: Arc<FakeKanshi>,
+    settings: Settings,
+    config: PathBuf,
+    /// The config as written.
+    old: String,
+}
+
+impl Desk {
+    fn new(scratch: &Scratch, backend: &Fake, earlier: &str, kanshi: FakeKanshi) -> Self {
+        std::fs::create_dir_all(&scratch.dir).unwrap();
+        let config = scratch.dir.join("config");
+        let old = format!("{earlier}{}", block(backend, &config, "home"));
+        std::fs::write(&config, &old).unwrap();
+        let kanshi = Arc::new(FakeKanshi {
+            current: Mutex::new(Some("home".to_owned())),
+            world: Some((config.clone(), Arc::clone(&backend.inner))),
+            ..kanshi
+        });
+        let settings = Settings {
+            kanshi: Some(Arc::clone(&kanshi) as Arc<dyn KanshiCtl>),
+            kanshi_config: Some(config.clone()),
+            kanshi_settle: Duration::from_millis(20),
+            restore_program: Some(env!("CARGO_BIN_EXE_outlay").into()),
+            ..scratch.settings()
+        };
+        Desk {
+            kanshi,
+            settings,
+            config,
+            old,
+        }
+    }
+
+    fn config(&self) -> String {
+        std::fs::read_to_string(&self.config).unwrap()
+    }
+}
+
+/// A profile block `name` that holds the displays of `backend` as they are.
+fn block(backend: &Fake, config: &std::path::Path, name: &str) -> String {
+    let snap = backend.query().unwrap();
+    let layout = Layout::from_snapshot(&snap).0;
+    kanshi::save(None, config, name, &layout, &snap).1
+}
+
+/// The edit the compositor ignores: eDP-1 to 150% and 240 px to the left.
+const EDIT: &str = "1<lt><lt>a<Enter>";
+
+/// The holding line of the Phase 2 hint.
+fn holds(name: &str) -> String {
+    format!(
+        "kanshi's profile `{name}` holds these displays: kanshi set them first, and the \
+         compositor keeps the first program's settings (Hyprland does)."
+    )
+}
+
+#[test]
+fn kanshi_holds_asks_then_applies_through_kanshi_and_keeps() {
+    let scratch = Scratch::new("kanshi-keep");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let desk = Desk::new(&scratch, &backend, "", FakeKanshi::default());
+    let mut rig = Rig::new(&backend, desk.settings.clone());
+    rig.press(EDIT);
+    let UiMode::KanshiHolds(plan) = &rig.app().mode else {
+        panic!("no question: {:?}", rig.app().mode)
+    };
+    assert_eq!(plan.profile, "home");
+    assert_eq!(plan.old, desk.old);
+    assert_eq!(plan.save.path, desk.config);
+    assert!(
+        plan.save.diff.iter().any(|l| l.starts_with('+')),
+        "{:?}",
+        plan.save.diff
+    );
+    let new = plan.save.text.clone();
+    assert_eq!(
+        desk.config(),
+        desk.old,
+        "nothing is written before the answer"
+    );
+    assert_eq!(desk.kanshi.reloads(), 0);
+    assert!(!rig.session.awaiting_answer());
+
+    rig.press("<Enter>");
+    let c = rig.countdown();
+    assert_eq!(desk.config(), new);
+    assert_eq!(desk.kanshi.reloads(), 1);
+    assert_eq!(
+        edp(&backend).scaling,
+        Scaling::Logical(1.5),
+        "kanshi applied it"
+    );
+    assert_eq!(edp(&backend).pos.x, 2240);
+    assert_eq!(backend.calls().len(), 1, "only the ignored direct apply");
+
+    rig.press_at("y", c.blocked_until);
+    assert_eq!(
+        rig.status(),
+        "Kept the new layout; it is saved in kanshi's profile `home`."
+    );
+    assert_eq!(rig.app().profile.as_deref(), Some("home"));
+    assert!(rig.app().pending().is_empty());
+    assert!(rig.session.kept);
+    assert_eq!(desk.config(), new, "the profile keeps the layout");
+    assert_eq!(desk.kanshi.reloads(), 1);
+    assert_eq!(rig.session.panic_revert(), None);
+}
+
+#[test]
+fn declining_the_kanshi_question_writes_nothing() {
+    for answer in ["n", "<Esc>"] {
+        let scratch = Scratch::new("kanshi-decline");
+        let backend = Fake::wayland().then(Next::Ignores);
+        let desk = Desk::new(&scratch, &backend, "", FakeKanshi::default());
+        let mut rig = Rig::new(&backend, desk.settings.clone());
+        rig.press(EDIT);
+        rig.press(answer);
+        assert!(matches!(rig.app().mode, UiMode::Normal), "{answer}");
+        assert_eq!(
+            rig.status(),
+            "Not applied: kanshi's profile `home` holds these displays."
+        );
+        assert_eq!(rig.app().pending().len(), 1, "the edit is still pending");
+        assert_eq!(desk.config(), desk.old);
+        assert_eq!(desk.kanshi.reloads(), 0);
+        assert!(!scratch.dir.join(KANSHI_BACKUP).exists());
+        assert!(!rig.session.awaiting_answer());
+        assert_eq!(rig.session.panic_revert(), None);
+    }
+}
+
+#[test]
+fn no_answer_puts_the_kanshi_config_back_and_reloads() {
+    let scratch = Scratch::new("kanshi-timeout");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let before = backend.query().unwrap();
+    let desk = Desk::new(&scratch, &backend, "", FakeKanshi::default());
+    let mut rig = Rig::new(&backend, desk.settings.clone());
+    rig.press(EDIT);
+    rig.press("<Enter>");
+    let c = rig.countdown();
+    rig.wait_until(c.deadline);
+    assert_eq!(desk.config(), desk.old);
+    assert_eq!(desk.kanshi.reloads(), 2);
+    assert_eq!(backend.query().unwrap(), before);
+    assert_eq!(
+        backend.calls().len(),
+        1,
+        "kanshi brought it back, not a direct restore"
+    );
+    assert_eq!(
+        rig.status(),
+        "No answer in 15 s: reverted to the previous layout. Your edits are still pending. \
+         Put kanshi's config back and reloaded it."
+    );
+    assert_eq!(rig.app().pending().len(), 1);
+    assert_eq!(rig.app().profile, None);
+    assert!(!rig.session.awaiting_answer());
+    assert_eq!(rig.session.panic_revert(), None);
+}
+
+#[test]
+fn n_and_a_signal_undo_through_kanshi() {
+    for signal in [false, true] {
+        let scratch = Scratch::new("kanshi-undo");
+        let backend = Fake::wayland().then(Next::Ignores);
+        let before = backend.query().unwrap();
+        let desk = Desk::new(&scratch, &backend, "", FakeKanshi::default());
+        let mut rig = Rig::new(&backend, desk.settings.clone());
+        rig.press(EDIT);
+        rig.press("<Enter>");
+        let c = rig.countdown();
+        assert_ne!(desk.config(), desk.old);
+        if signal {
+            rig.signal.store(true, Ordering::SeqCst);
+            rig.session.perform(&mut rig.input);
+            assert!(rig.session.quit);
+        } else {
+            rig.press_at("n", c.blocked_until);
+            assert!(rig.status().starts_with("Reverted to the previous layout."));
+        }
+        assert_eq!(desk.config(), desk.old, "signal: {signal}");
+        assert_eq!(desk.kanshi.reloads(), 2);
+        assert_eq!(backend.query().unwrap(), before);
+        assert!(!rig.session.awaiting_answer());
+    }
+}
+
+#[test]
+fn a_refused_reload_restores_the_config_and_names_kanshi() {
+    let scratch = Scratch::new("kanshi-refused");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let before = backend.query().unwrap();
+    let refusing = FakeKanshi {
+        refuse: Some("fr.emersion.kanshi.ProfileNotMatched"),
+        ..FakeKanshi::default()
+    };
+    let desk = Desk::new(&scratch, &backend, "", refusing);
+    let mut rig = Rig::new(&backend, desk.settings.clone());
+    rig.press(EDIT);
+    rig.press("<Enter>");
+    assert_eq!(
+        rig.message(),
+        format!(
+            "Apply failed: kanshi refused the reload: ProfileNotMatched. | Nothing changed. | {} \
+             is back, but kanshi did not reload it: kanshi refused: ProfileNotMatched. | Run \
+             `kanshictl reload` to let kanshi read it.",
+            desk.config.display()
+        )
+    );
+    assert_eq!(desk.config(), desk.old);
+    assert_eq!(backend.query().unwrap(), before);
+    assert_eq!(rig.app().pending().len(), 1);
+    assert!(!rig.session.awaiting_answer());
+    assert_eq!(rig.session.panic_revert(), None);
+}
+
+#[test]
+fn kanshi_picking_another_profile_is_undone() {
+    // A profile before `home` with `...output`: outlay leaves those to kanshi, and this kanshi
+    // picks it on the reload.
+    let scratch = Scratch::new("kanshi-other");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let before = backend.query().unwrap();
+    let earlier = "profile anywhere {\n\toutput eDP-1 enable scale 2 position 0,2000\n\t...output * \
+                   enable\n}\n\n";
+    let desk = Desk::new(&scratch, &backend, earlier, FakeKanshi::default());
+    let mut rig = Rig::new(&backend, desk.settings.clone());
+    rig.press(EDIT);
+    assert!(matches!(rig.app().mode, UiMode::KanshiHolds(_)));
+    rig.press("<Enter>");
+    let message = rig.message();
+    assert!(
+        message.starts_with("Apply failed: kanshi applied `anywhere` instead of `home`. | "),
+        "{message}"
+    );
+    assert!(
+        message.ends_with(
+            " | Reverted to the previous layout. | Put kanshi's config back and reloaded it."
+        ),
+        "{message}"
+    );
+    assert_eq!(desk.config(), desk.old);
+    assert_eq!(desk.kanshi.reloads(), 2);
+    assert_eq!(
+        backend.query().unwrap(),
+        before,
+        "kanshi picked `anywhere` again, so the direct restore put it back"
+    );
+    assert_eq!(backend.calls().len(), 2);
+    assert!(!rig.session.awaiting_answer());
+}
+
+#[test]
+fn a_reload_that_changes_nothing_hints_at_a_second_kanshi() {
+    let scratch = Scratch::new("kanshi-inert");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let inert = FakeKanshi {
+        inert: true,
+        ..FakeKanshi::default()
+    };
+    let desk = Desk::new(&scratch, &backend, "", inert);
+    let mut rig = Rig::new(&backend, desk.settings.clone());
+    rig.press(EDIT);
+    rig.press("<Enter>");
+    assert_eq!(
+        rig.message(),
+        "Apply failed: The layout did not come out as asked: |   eDP-1 is at 200% instead of \
+         150%. |   eDP-1 is at 1440x900+2480+1440 instead of 1920x1200+2240+1440. | Nothing \
+         changed. | Put kanshi's config back and reloaded it. | Another program may have set \
+         these displays before this kanshi (`pgrep -a kanshi`)."
+    );
+    assert_eq!(desk.config(), desk.old);
+    assert_eq!(desk.kanshi.reloads(), 2);
+    assert_eq!(
+        backend.calls().len(),
+        1,
+        "no direct restore: nothing changed"
+    );
+}
+
+#[test]
+fn a_config_changed_since_the_question_is_not_overwritten() {
+    let scratch = Scratch::new("kanshi-changed");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let desk = Desk::new(&scratch, &backend, "", FakeKanshi::default());
+    let mut rig = Rig::new(&backend, desk.settings.clone());
+    rig.press(EDIT);
+    let edited = format!("{}# edited meanwhile\n", desk.old);
+    std::fs::write(&desk.config, &edited).unwrap();
+    rig.press("<Enter>");
+    assert_eq!(
+        rig.message(),
+        "Apply failed: kanshi's config changed since the question; nothing was written."
+    );
+    assert_eq!(desk.config(), edited);
+    assert_eq!(desk.kanshi.reloads(), 0);
+    assert!(!scratch.dir.join(KANSHI_BACKUP).exists());
+    let revert = std::fs::read_to_string(scratch.revert_file()).unwrap();
+    assert!(
+        !revert.contains("--kanshi-undo"),
+        "the direct apply's: {revert}"
+    );
+    assert_eq!(rig.session.panic_revert(), None);
+    assert_eq!(rig.app().pending().len(), 1);
+}
+
+#[test]
+fn an_anonymous_or_missing_profile_only_reports() {
+    let ignored = "Apply failed: The layout did not come out as asked: |   eDP-1 is at 200% \
+                   instead of 150%. |   eDP-1 is at 1440x900+2480+1440 instead of \
+                   1920x1200+2240+1440. | Nothing changed.";
+    // kanshi holds a profile the config does not have: it reads another file.
+    let scratch = Scratch::new("kanshi-missing");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let desk = Desk::new(&scratch, &backend, "", FakeKanshi::default());
+    *desk.kanshi.current.lock().unwrap() = Some("work".to_owned());
+    let mut rig = Rig::new(&backend, desk.settings.clone());
+    rig.press(EDIT);
+    assert_eq!(
+        rig.message(),
+        format!(
+            "{ignored} | {} | Save the layout into `work` (w), then run `kanshictl reload` to let \
+             kanshi apply it. | outlay cannot apply it through kanshi: {} has no profile `work`, \
+             so kanshi may read another file.",
+            holds("work"),
+            desk.config.display()
+        )
+    );
+    assert_eq!(desk.config(), desk.old);
+    assert_eq!(desk.kanshi.reloads(), 0);
+
+    // An anonymous profile: kanshi's number for it need not be outlay's.
+    let scratch = Scratch::new("kanshi-anonymous");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let desk = Desk::new(&scratch, &backend, "", FakeKanshi::default());
+    let anonymous = desk.old.replacen("profile home", "profile", 1);
+    std::fs::write(&desk.config, &anonymous).unwrap();
+    let name = "<anonymous profile 1>";
+    *desk.kanshi.current.lock().unwrap() = Some(name.to_owned());
+    let mut rig = Rig::new(&backend, desk.settings.clone());
+    rig.press(EDIT);
+    let message = rig.message();
+    assert!(
+        message.ends_with(&format!(
+            " | outlay cannot apply it through kanshi: `{name}` has no name in the config, and \
+             kanshi numbers such profiles anew on every reload."
+        )),
+        "{message}"
+    );
+    assert!(message.contains(&holds(name)), "{message}");
+    assert_eq!(desk.config(), anonymous);
+    assert_eq!(desk.kanshi.reloads(), 0);
+}
+
+#[test]
+fn an_earlier_fitting_profile_only_reports() {
+    let scratch = Scratch::new("kanshi-earlier");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let earlier = format!(
+        "{}\n",
+        block(&backend, &scratch.dir.join("config"), "first")
+    );
+    let desk = Desk::new(&scratch, &backend, &earlier, FakeKanshi::default());
+    let mut rig = Rig::new(&backend, desk.settings.clone());
+    rig.press(EDIT);
+    let message = rig.message();
+    assert!(
+        message.ends_with(
+            " | outlay cannot apply it through kanshi: kanshi would pick `first` after a reload."
+        ),
+        "{message}"
+    );
+    assert_eq!(desk.config(), desk.old);
+    assert_eq!(desk.kanshi.reloads(), 0);
+}
+
+#[test]
+fn the_kanshi_revert_sh_is_armed_before_the_config_changes() {
+    let scratch = Scratch::new("kanshi-armed");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let watching = FakeKanshi {
+        watch: Some(scratch.revert_file()),
+        ..FakeKanshi::default()
+    };
+    let desk = Desk::new(&scratch, &backend, "", watching);
+    let backup = scratch.dir.join(KANSHI_BACKUP);
+    let mut rig = Rig::new(&backend, desk.settings.clone());
+    rig.press(EDIT);
+    rig.press("<Enter>");
+    let c = rig.countdown();
+    let seen = desk.kanshi.seen.lock().unwrap().clone();
+    let undo = format!(
+        "exec '{}' restore --kanshi-undo '{}' '{}' - <<'OUTLAY-CAPTURE'\n",
+        env!("CARGO_BIN_EXE_outlay"),
+        desk.config.display(),
+        backup.display()
+    );
+    assert!(seen[0].contains(&undo), "{}", seen[0]);
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), desk.old);
+    assert_eq!(
+        rig.session.panic_revert(),
+        Some(scratch.revert_file().as_path())
+    );
+    rig.press_at("n", c.blocked_until);
+    assert_eq!(rig.session.panic_revert(), None);
+
+    // A backup that cannot be written stops the apply before kanshi's config changes.
+    let scratch = Scratch::new("kanshi-unarmed");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let desk = Desk::new(&scratch, &backend, "", FakeKanshi::default());
+    // A directory where the backup goes.
+    let backup = scratch.dir.join(KANSHI_BACKUP);
+    std::fs::create_dir_all(backup.join("in-the-way")).unwrap();
+    let mut rig = Rig::new(&backend, desk.settings.clone());
+    rig.press(EDIT);
+    rig.press("<Enter>");
+    let message = rig.message();
+    assert!(
+        message.starts_with(&format!(
+            "Apply failed: Could not write {}: ",
+            backup.display()
+        )),
+        "{message}"
+    );
+    assert!(
+        message.ends_with(&format!(
+            ". Nothing was written to {}.",
+            desk.config.display()
+        )),
+        "{message}"
+    );
+    assert_eq!(desk.config(), desk.old);
+    assert_eq!(desk.kanshi.reloads(), 0);
+    assert_eq!(rig.session.panic_revert(), None);
+}
+
+#[test]
+fn outlay_apply_never_asks() {
+    let scratch = Scratch::new("kanshi-cli");
+    let backend = Fake::wayland().then(Next::Ignores);
+    let desk = Desk::new(&scratch, &backend, "", FakeKanshi::default());
+    let mut rig = Rig::new(&backend, apply_settings(desk.settings.clone()));
+    rig.press(EDIT);
+    let message = rig.message();
+    assert!(
+        message.ends_with(&format!(
+            " | {} | Save the layout into `home` (w), then run `kanshictl reload` to let kanshi \
+             apply it.",
+            holds("home")
+        )),
+        "{message}"
+    );
+    assert_eq!(desk.config(), desk.old);
+    assert_eq!(desk.kanshi.reloads(), 0);
 }
