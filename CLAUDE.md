@@ -33,8 +33,9 @@ cargo test
   and checks the rendered screen; the way to test the event loop, signals and the apply flow.
 - `OUTLAY_TEST_SWAY=$(command -v sway) cargo test --test wayland_live`: the Wayland backend
   against headless sway (no window, a private runtime dir). Without the variable these tests
-  print "skipped" and pass. `OUTLAY_TEST_KANSHI=$(command -v kanshi)` adds the kanshi interplay
-  test.
+  print "skipped" and pass. `OUTLAY_TEST_KANSHI=$(command -v kanshi)` adds the kanshi tests:
+  the interplay, the control socket, and the editor's apply through kanshi (a deaf backend
+  stands in for Hyprland, which keeps the first client's settings).
 - `OUTLAY_TEST_XVFB=$(command -v Xvfb) cargo test --test x11_events -- --nocapture`: the RandR
   events of `outlay watch` from Xvfb (no window). Without the variable the test prints
   "skipped" and passes.
@@ -94,7 +95,9 @@ cargo test
 - `src/wayland/`: `capture.rs` (the `wlr-randr --json` capture ↔ `Snapshot`, `dump`, the
   Wayland `revert.sh`), `client.rs` (`WlrBackend`, the `zwlr_output_manager_v1` client, and
   `hang_up` for the panic hook), `command.rs` (`Plan` → the equivalent `wlr-randr` command),
-  `kanshi.rs` (kanshi config reader and block writer that keeps every other byte).
+  `kanshi.rs` (kanshi config reader and block writer that keeps every other byte, and
+  `Block::holds`, kanshi's rule for the profile that fits), `kanshictl.rs` (kanshi's varlink
+  control socket: `Status` and `Reload`, behind the `KanshiCtl` trait).
 - `src/model/`: snapshot types (with `Caps` and `Kind`, X11 or Wayland), geometry, the layout
   and its stick links, movement, validation, undo history, `profile.rs` (the neutral profile spec: targets by name, description glob or
   `*`, matched onto a snapshot, → layout with remap) and `orientation.rs` (rotation and
@@ -105,13 +108,15 @@ cargo test
   `src/wm.rs`: the keyboard focus over the i3/sway IPC socket, put back after each change to
   the screens.
 - `src/profile.rs`: `outlay apply` and `outlay save`; the apply reuses the editor's `Session`.
-  `src/restore.rs`: the hidden `outlay restore` a Wayland `revert.sh` runs. `src/watch.rs`:
+  `src/restore.rs`: the hidden `outlay restore` a Wayland `revert.sh` runs (with
+  `--kanshi-undo FILE BACKUP` it first puts kanshi's config back and reloads it). `src/watch.rs`:
   `outlay watch`, the service that applies the first fitting profile when displays change
   (`decide` is pure; `Watch::step` is one round), with the panel fail-safe. On live X11 it
   waits for RandR events (`src/xrandr/events.rs`, `x11rb` without libxcb).
 - `src/tui/`: the editor. `app.rs` holds the state and `handle_key` (pure: it returns effects),
   `session.rs` carries the effects out (test → apply → verify → countdown → keep/revert, hooks,
-  OSC 52, profiles) behind the `Backend` and `Input` traits, `mod.rs` owns the terminal, signals
+  OSC 52, profiles, and the apply through kanshi's profile when the compositor keeps kanshi's
+  settings) behind the `Backend` and `Input` traits, `mod.rs` owns the terminal, signals
   and panic hook, `keys.rs` the keymap table, `canvas.rs` the to-scale drawing and sticky
   viewport (also used by `outlay show`), `ui.rs` the screen composition.
 - `install.sh`: the `curl | sh` installer and updater. `.github/workflows/release.yml` builds the
@@ -122,7 +127,7 @@ cargo test
   `tests/commands.rs` the golden apply/revert/script commands, `tests/tui.rs` key sequences
   and insta screen snapshots (`tests/snapshots/`; review `.snap.new` files before renaming them),
   `tests/apply.rs` the apply flow with a fake backend, clock and signal flag (and the focus,
-  with the fake i3 IPC socket in `tests/common/wm.rs`),
+  with the fake i3 IPC socket in `tests/common/wm.rs`; kanshi with `FakeKanshi`),
   `tests/profiles.rs` the user's scripts (copied into `tests/fixtures/screenlayout/`) on the
   fixtures, the remap, the round trip, and `w`/`e` through the session with temporary dirs,
   `tests/install.rs` `install.sh` piped into `sh -s --` against a `file://` fake release, with a

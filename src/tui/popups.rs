@@ -9,7 +9,8 @@ use ratatui::widgets::{Block, Clear, LineGauge, Padding, Paragraph, Widget, Wrap
 use crate::model::validate::Severity;
 
 use super::app::{
-    App, ApplyPreview, Countdown, Message, Picker, ProfilePicker, Question, RemapDialog, SavePlan,
+    App, ApplyPreview, Countdown, KanshiPlan, Message, Picker, ProfilePicker, Question,
+    RemapDialog, SavePlan,
 };
 use super::canvas::{self, Scene, Viewport, truncate};
 use super::keys::Context;
@@ -425,15 +426,10 @@ pub fn remap(app: &App, dialog: &RemapDialog, area: Rect, buf: &mut Buffer) {
     );
 }
 
-/// "Overwrite this profile?" with the line diff.
-pub fn overwrite(app: &App, plan: &SavePlan, area: Rect, buf: &mut Buffer) {
-    let mut lines = vec![Line::from(format!(
-        "{} exists and differs:",
-        super::session::tilde(&plan.path)
-    ))];
-    lines.push(Line::default());
-    let rows = usize::from(area.height.saturating_sub(9));
-    let changed: Vec<&String> = plan.diff.iter().filter(|l| !l.starts_with("  ")).collect();
+/// The changed lines of `diff`, at most `rows` of them, then how many more there are.
+fn diff_lines(app: &App, diff: &[String], rows: usize) -> Vec<Line<'static>> {
+    let changed: Vec<&String> = diff.iter().filter(|l| !l.starts_with("  ")).collect();
+    let mut lines = Vec::new();
     for line in changed.iter().take(rows) {
         let style = if line.starts_with('+') {
             app.theme.success()
@@ -448,7 +444,49 @@ pub fn overwrite(app: &App, plan: &SavePlan, area: Rect, buf: &mut Buffer) {
             app.theme.dim(),
         ));
     }
+    lines
+}
+
+/// "Overwrite this profile?" with the line diff.
+pub fn overwrite(app: &App, plan: &SavePlan, area: Rect, buf: &mut Buffer) {
+    let mut lines = vec![Line::from(format!(
+        "{} exists and differs:",
+        super::session::tilde(&plan.path)
+    ))];
+    lines.push(Line::default());
+    let rows = usize::from(area.height.saturating_sub(9));
+    lines.extend(diff_lines(app, &plan.diff, rows));
     lines.push(Line::default());
     lines.push(Line::from("Overwrite it? Other lines stay as they are."));
     text_popup(app, "save".to_owned(), lines, Context::Confirm, area, buf);
+}
+
+/// "Save this layout to kanshi's profile and let kanshi apply it?" with the diff of kanshi's
+/// config.
+pub fn kanshi_holds(app: &App, plan: &KanshiPlan, area: Rect, buf: &mut Buffer) {
+    let mut lines = vec![
+        Line::from(format!(
+            "kanshi's profile `{}` holds these displays.",
+            plan.profile
+        )),
+        Line::default(),
+    ];
+    if plan.save.diff.is_empty() {
+        lines.push(Line::from(format!(
+            "{} has this layout already.",
+            super::session::tilde(&plan.save.path)
+        )));
+    } else {
+        lines.push(Line::from(format!(
+            "{} would change:",
+            super::session::tilde(&plan.save.path)
+        )));
+        let rows = usize::from(area.height.saturating_sub(11));
+        lines.extend(diff_lines(app, &plan.save.diff, rows));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(
+        "Save this layout to it and let kanshi apply it?",
+    ));
+    text_popup(app, "kanshi".to_owned(), lines, Context::Confirm, area, buf);
 }

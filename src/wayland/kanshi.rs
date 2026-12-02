@@ -271,6 +271,28 @@ pub struct Block {
     pub profile: Profile,
     /// The block's `output` directives, one per entry of `profile`.
     pub outputs: Vec<Written>,
+    /// Whether the block has `...output` directives, which match any number of heads.
+    pub any_number: bool,
+}
+
+impl Block {
+    /// Whether kanshi would pick this profile for `snap`'s displays (`match_profile` in
+    /// `main.c`): every `output` takes a connected head of its own, and no connected head is
+    /// left over. With `...output` lines, heads may be left over: outlay does not read their
+    /// criteria, so it takes them to match the rest.
+    pub fn holds(&self, snap: &Snapshot) -> bool {
+        let found = self.profile.matches(snap);
+        // kanshi knows only the heads the compositor reports, so an `output` that names a
+        // display that is not connected matches nothing, even one that turns it off.
+        let connected = |i: usize| snap.outputs[i].is_connected();
+        if !found.iter().all(|f| f.is_some_and(connected)) {
+            return false;
+        }
+        self.any_number
+            || (0..snap.outputs.len())
+                .filter(|&i| connected(i))
+                .all(|i| found.contains(&Some(i)))
+    }
 }
 
 /// An `output` directive in a profile block, as the file has it.
@@ -731,6 +753,7 @@ impl Reader {
                     ..Profile::default()
                 },
                 outputs,
+                any_number: raw.any_number > 0,
             });
         }
         Config {

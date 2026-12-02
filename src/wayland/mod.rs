@@ -5,6 +5,7 @@ pub mod capture;
 pub mod client;
 pub mod command;
 pub mod kanshi;
+pub mod kanshictl;
 
 pub use client::WlrBackend;
 
@@ -20,13 +21,20 @@ pub use crate::model::orientation::{
 pub const DEMO: &str = include_str!("../../tests/fixtures/wayland/demo.json");
 
 /// The `revert.sh` written before an apply on Wayland: it hands the state from before the apply,
-/// as a capture, to `outlay restore`, which applies it back. `program` is outlay itself.
-pub fn revert_script(program: &Path, before: &Snapshot) -> String {
-    let program = program.to_string_lossy().replace('\'', r"'\''");
+/// as a capture, to `outlay restore`, which applies it back. `program` is outlay itself. With
+/// `kanshi` set to kanshi's config file and a copy of it from before outlay wrote it, the restore
+/// first puts that copy back and has kanshi reload it.
+pub fn revert_script(program: &Path, before: &Snapshot, kanshi: Option<(&Path, &Path)>) -> String {
+    let quoted = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"));
+    let undo = match kanshi {
+        Some((file, backup)) => format!(" --kanshi-undo {} {}", quoted(file), quoted(backup)),
+        None => String::new(),
+    };
     format!(
         "#!/bin/sh\n# Written by outlay {} before an apply. It restores the layout from before \
-         it.\nexec '{program}' restore - <<'OUTLAY-CAPTURE'\n{}OUTLAY-CAPTURE\n",
+         it.\nexec {} restore{undo} - <<'OUTLAY-CAPTURE'\n{}OUTLAY-CAPTURE\n",
         env!("CARGO_PKG_VERSION"),
+        quoted(program),
         capture::write(before),
     )
 }
@@ -190,6 +198,37 @@ mod tests {
             "flipped-180"
         );
         assert_eq!(transform_name(Rotation::Left, Reflection::XY), "270");
+    }
+
+    #[test]
+    fn the_kanshi_revert_script_names_the_file_and_backup() {
+        let before = capture::parse(DEMO).unwrap();
+        let plain = revert_script(Path::new("/opt/out lay/outlay"), &before, None);
+        assert!(
+            plain.contains("\nexec '/opt/out lay/outlay' restore - <<'OUTLAY-CAPTURE'\n"),
+            "{plain}"
+        );
+        let script = revert_script(
+            Path::new("/opt/out lay/outlay"),
+            &before,
+            Some((
+                Path::new("/home/me/.config/kanshi/config"),
+                Path::new("/run/user/1000/outlay/kanshi's config"),
+            )),
+        );
+        assert!(
+            script.contains(
+                "\nexec '/opt/out lay/outlay' restore --kanshi-undo \
+                 '/home/me/.config/kanshi/config' '/run/user/1000/outlay/kanshi'\\''s config' - \
+                 <<'OUTLAY-CAPTURE'\n"
+            ),
+            "{script}"
+        );
+        assert_eq!(
+            script.split_once("<<'OUTLAY-CAPTURE'\n").unwrap().1,
+            plain.split_once("<<'OUTLAY-CAPTURE'\n").unwrap().1,
+            "the same capture"
+        );
     }
 
     #[test]

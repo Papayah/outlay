@@ -829,12 +829,7 @@ pub fn output_mismatches(name: &str, want: &OutputState, out: &Output, caps: Cap
             if let Some(mode) = &want.mode
                 && live.mode != mode.id
             {
-                found.push(format!(
-                    "{name} runs mode 0x{:x} instead of 0x{:x} ({}).",
-                    live.mode,
-                    mode.id,
-                    mode.summary()
-                ));
+                found.push(mode_mismatch(name, live.mode, mode, out, caps));
             }
             let mut rect = Rect::from_parts(want.pos, want.size());
             if let (Scaling::Logical(got), Scaling::Logical(asked)) = (&live.scaling, &want.scaling)
@@ -871,6 +866,27 @@ pub fn output_mismatches(name: &str, want: &OutputState, out: &Output, caps: Cap
         }
     }
     found
+}
+
+/// One line for a mode that is not the one asked for. Wayland mode ids mean nothing to the
+/// user, so there it names the sizes, with three-decimal rates when the two read alike.
+fn mode_mismatch(name: &str, live_id: ModeId, want: &Mode, out: &Output, caps: Caps) -> String {
+    let live = out.modes.iter().find(|m| m.id == live_id);
+    match (caps.kind, live) {
+        (Kind::Wayland, Some(live)) => {
+            let (mut got, mut asked) = (live.summary(), want.summary());
+            if got == asked {
+                got = format!("{}x{}@{:.3}", live.width, live.height, live.refresh);
+                asked = format!("{}x{}@{:.3}", want.width, want.height, want.refresh);
+            }
+            format!("{name} runs {got} instead of {asked}.")
+        }
+        _ => format!(
+            "{name} runs mode 0x{live_id:x} instead of 0x{:x} ({}).",
+            want.id,
+            want.summary()
+        ),
+    }
 }
 
 fn scale_text(t: &Scaling) -> String {

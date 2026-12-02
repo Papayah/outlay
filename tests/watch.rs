@@ -182,7 +182,7 @@ fn decide_turns_on_a_panel_that_is_the_only_output_and_off() {
     assert_eq!(d.layout.rect(p), Rect::new(0, 0, 1920, 1080));
     assert_eq!(
         d.summary(),
-        "No profile fits. Only eDP-1 is connected: turning it on."
+        "kanshi switches profiles on Wayland. Only eDP-1 is connected: turning it on."
     );
     assert_valid(&d, &snap);
 }
@@ -198,7 +198,7 @@ fn decide_turns_the_panel_on_beside_hyprlands_fallback_head() {
     assert_eq!(d.layout.rect(p), Rect::new(0, 0, 1920, 1080));
     assert_eq!(
         d.summary(),
-        "No profile fits. Only eDP-1 is connected: turning it on."
+        "kanshi switches profiles on Wayland. Only eDP-1 is connected: turning it on."
     );
 }
 

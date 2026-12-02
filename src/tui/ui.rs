@@ -78,6 +78,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         UiMode::Profiles(picker) => popups::profiles(app, picker, main, buf),
         UiMode::Remap(dialog) => popups::remap(app, dialog, main, buf),
         UiMode::Overwrite(plan) => popups::overwrite(app, plan, main, buf),
+        UiMode::KanshiHolds(plan) => popups::kanshi_holds(app, plan, main, buf),
         _ => {}
     }
 }

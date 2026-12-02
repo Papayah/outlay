@@ -219,6 +219,41 @@ fn criteria_match_as_kanshi_matches() {
 }
 
 #[test]
+fn a_block_holds_when_every_head_is_matched() {
+    // kanshi picks a profile when each `output` takes a head of its own and no head is left.
+    let snap = demo();
+    let config = config();
+    let holds = |name: &str| config.find(name).unwrap().holds(&snap);
+    assert!(holds("home"), "all four heads, by name, alias and glob");
+    assert!(
+        holds("nomad"),
+        "`...output *` takes the three heads eDP-1 leaves"
+    );
+    assert!(config.find("nomad").unwrap().any_number);
+    assert!(!config.find("home").unwrap().any_number);
+    assert!(
+        !holds("<anonymous profile 1>"),
+        "eDP-1 and `*` take two heads; two are left over"
+    );
+
+    // With the LG unplugged, `home` names a head kanshi does not see.
+    let mut three = snap.clone();
+    three.outputs.retain(|o| o.name != "DP-4");
+    assert!(!config.find("home").unwrap().holds(&three));
+    assert!(config.find("nomad").unwrap().holds(&three));
+    let p = |text: &str| {
+        kanshi::parse(Path::new("/k/config"), text)
+            .profiles
+            .remove(0)
+    };
+    let trio = p(
+        "profile trio {\n output eDP-1 enable\n output DP-3 enable\n output HDMI-A-1 disable\n}\n",
+    );
+    assert!(trio.holds(&three));
+    assert!(!trio.holds(&snap), "DP-4 is left over");
+}
+
+#[test]
 fn an_unknown_description_is_remapped() {
     let snap = demo();
     let office = profile("office");

@@ -55,6 +55,9 @@ pub enum Effect {
     SaveProfile(String),
     /// Write a profile that the user agreed to overwrite.
     WriteProfile(SavePlan),
+    /// Save the layout into kanshi's profile, have kanshi reload it, verify the result, and
+    /// start the countdown.
+    ApplyThroughKanshi(Box<KanshiPlan>),
 }
 
 /// A profile read from disk, with what it would do on the current outputs.
@@ -116,6 +119,21 @@ pub struct SavePlan {
     pub path: PathBuf,
     pub text: String,
     pub diff: Vec<String>,
+}
+
+/// An apply the compositor took and ignored while kanshi's profile holds the displays: saving
+/// the layout into that profile and reloading kanshi gets it through.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KanshiPlan {
+    /// The kanshi profile that holds the displays.
+    pub profile: String,
+    /// What saving the layout into it writes, with the diff to show.
+    pub save: SavePlan,
+    /// The file as it was when the question was asked; the save goes ahead only over these
+    /// bytes, and a revert puts them back.
+    pub old: String,
+    /// The apply that was ignored: the layout to verify the result against.
+    pub request: ApplyRequest,
 }
 
 /// What to apply: the plan, and the layout it should produce, for verification.
@@ -308,6 +326,8 @@ pub enum UiMode {
     Remap(Box<RemapDialog>),
     /// "Overwrite this profile?" with the diff.
     Overwrite(SavePlan),
+    /// "Save this layout to kanshi's profile and let kanshi apply it?" with the diff.
+    KanshiHolds(Box<KanshiPlan>),
 }
 
 /// Settings the editor starts with.
@@ -475,7 +495,7 @@ impl App {
             UiMode::SavePrompt(_) => Context::SavePrompt,
             UiMode::Profiles(_) => Context::Profiles,
             UiMode::Remap(_) => Context::Remap,
-            UiMode::Overwrite(_) => Context::Confirm,
+            UiMode::Overwrite(_) | UiMode::KanshiHolds(_) => Context::Confirm,
         }
     }
 
@@ -1229,6 +1249,22 @@ impl App {
     }
 
     fn confirm_key(&mut self, action: Action) -> Vec<Effect> {
+        if let UiMode::KanshiHolds(plan) = &self.mode {
+            let plan = plan.clone();
+            if action == Action::Accept {
+                self.mode = UiMode::Applying;
+                return vec![Effect::ApplyThroughKanshi(plan)];
+            }
+            self.mode = UiMode::Normal;
+            self.say(
+                Severity::Warning,
+                format!(
+                    "Not applied: kanshi's profile `{}` holds these displays.",
+                    plan.profile
+                ),
+            );
+            return Vec::new();
+        }
         if let UiMode::Overwrite(plan) = &self.mode {
             let plan = plan.clone();
             self.mode = UiMode::Normal;
@@ -1772,6 +1808,12 @@ impl App {
     /// A save would change an existing file: ask first, showing the diff.
     pub fn confirm_overwrite(&mut self, plan: SavePlan) {
         self.mode = UiMode::Overwrite(plan);
+    }
+
+    /// An apply went through and changed nothing while kanshi's profile holds the displays: ask
+    /// whether to save the layout into that profile and let kanshi apply it.
+    pub fn confirm_kanshi(&mut self, plan: KanshiPlan) {
+        self.mode = UiMode::KanshiHolds(Box::new(plan));
     }
 
     /// The profile was written; `then` is what to do next, if anything.

@@ -212,7 +212,11 @@ fn revert_sh_restores_the_layout_from_before() {
     let before = connect(&sway).query().unwrap();
     let script = sway.runtime.join("revert.sh");
     let program = std::path::Path::new(env!("CARGO_BIN_EXE_outlay"));
-    std::fs::write(&script, outlay::wayland::revert_script(program, &before)).unwrap();
+    std::fs::write(
+        &script,
+        outlay::wayland::revert_script(program, &before, None),
+    )
+    .unwrap();
 
     sway.swaymsg(&[
         "output",
@@ -580,6 +584,213 @@ fn kanshi_lets_an_apply_stand_until_a_hotplug_or_a_reload() {
     assert_eq!(backend.query().unwrap(), live, "{}", kanshi.log());
 }
 
+/// The profile `desk` with HEADLESS-2 left of HEADLESS-1, as the editor tests pin them.
+const DESK: &str = "profile desk {\n\toutput HEADLESS-1 enable position 1280,0\n\toutput HEADLESS-2 enable position 0,0\n}\n";
+
+/// `DESK` with every setting named. kanshi sets only what a profile names, so only a profile
+/// like this one puts a scale or a transform back when outlay's revert reloads it.
+const DESK_FULL: &str = "profile desk {\n\toutput HEADLESS-1 enable mode --custom 1280x720 position 1280,0 scale 1 transform normal\n\toutput HEADLESS-2 enable mode --custom 1280x720 position 0,0 scale 1 transform normal\n}\n";
+
+/// kanshi's control socket in sway's private runtime directory.
+fn kanshi_socket(sway: &Sway) -> outlay::wayland::kanshictl::KanshiSocket {
+    outlay::wayland::kanshictl::KanshiSocket::new(
+        sway.runtime
+            .join(format!("fr.emersion.kanshi.{}", sway.display)),
+    )
+}
+
+#[test]
+fn kanshi_socket_reads_status_and_a_broken_config_is_refused() {
+    use outlay::wayland::kanshictl::{CtlError, KanshiCtl};
+
+    let Some(sway) = Sway::start(2) else { return };
+    let config = sway.runtime.join("kanshi-config");
+    std::fs::write(&config, DESK).unwrap();
+    let socket = kanshi_socket(&sway);
+    assert!(
+        matches!(socket.status(), Err(CtlError::NotRunning)),
+        "nothing listens before kanshi starts"
+    );
+    let Some(kanshi) = Kanshi::start(&sway, &config) else {
+        return;
+    };
+    kanshi.applied(&sway, 1);
+    let status = socket
+        .status()
+        .unwrap_or_else(|e| panic!("{e}\n{}", kanshi.log()));
+    assert_eq!(status.current.as_deref(), Some("desk"));
+    assert_eq!(status.pending, None);
+
+    socket
+        .reload()
+        .unwrap_or_else(|e| panic!("{e}\n{}", kanshi.log()));
+    kanshi.applied(&sway, 2);
+
+    // A config with no profile for these heads: kanshi refuses the reload, leaves the heads as
+    // they are, and forgets `desk`: it has no current profile until a reload matches again.
+    std::fs::write(
+        &config,
+        "profile elsewhere {\n\toutput NOWHERE-1 enable\n}\n",
+    )
+    .unwrap();
+    match socket.reload() {
+        Err(CtlError::Refused(name)) => {
+            assert_eq!(
+                name,
+                "fr.emersion.kanshi.ProfileNotMatched",
+                "{}",
+                kanshi.log()
+            );
+        }
+        other => panic!("{other:?}\n{}", kanshi.log()),
+    }
+    let status = socket.status().unwrap();
+    assert_eq!(status.current, None, "{}", kanshi.log());
+    assert_eq!(sway.rect("HEADLESS-1"), (1280, 0, 1280, 720));
+    std::fs::write(&config, DESK).unwrap();
+    socket.reload().unwrap();
+    assert_eq!(socket.status().unwrap().current.as_deref(), Some("desk"));
+}
+
+/// The editor's route when the compositor keeps kanshi's settings (Hyprland): sway honours a
+/// direct apply, so `Deaf` reports success and sends nothing, as Hyprland's answer looks. The
+/// editor then asks, saves the layout into kanshi's profile, reloads kanshi, and on no answer
+/// puts the old config back; kept, the profile holds the new layout.
+#[test]
+fn the_editor_applies_through_kanshi_and_puts_the_config_back() {
+    use outlay::backend::{ApplyOutcome, Verdict};
+    use outlay::tui::app::{App, Options, UiMode};
+    use outlay::tui::session::{Input, Session, Settings};
+    use outlay::wayland::kanshictl::KanshiCtl;
+    use ratatui::crossterm::event::Event;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    struct NoInput;
+    impl Input for NoInput {
+        fn drain(&mut self) {}
+    }
+
+    /// A compositor that answers `succeeded` and keeps the first client's settings.
+    struct Deaf(WlrBackend);
+    impl Backend for Deaf {
+        fn query(&self) -> anyhow::Result<Snapshot> {
+            self.0.query()
+        }
+        fn requery(&self) -> anyhow::Result<Snapshot> {
+            self.0.requery()
+        }
+        fn test(&self, plan: &Plan) -> anyhow::Result<Verdict> {
+            self.0.test(plan)
+        }
+        fn apply(&self, _plan: &Plan) -> anyhow::Result<ApplyOutcome> {
+            Ok(ApplyOutcome {
+                success: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        fn dump(&self) -> anyhow::Result<String> {
+            self.0.dump()
+        }
+        fn is_live(&self) -> bool {
+            true
+        }
+    }
+
+    let Some(sway) = Sway::start(2) else { return };
+    let config = sway.runtime.join("kanshi-config");
+    std::fs::write(&config, DESK_FULL).unwrap();
+    let Some(kanshi) = Kanshi::start(&sway, &config) else {
+        return;
+    };
+    kanshi.applied(&sway, 1);
+    let backend = Deaf(connect(&sway));
+    let before = backend.query().unwrap();
+    assert_eq!(sway.rect("HEADLESS-2"), (0, 0, 1280, 720));
+    let revert = sway.runtime.join("state").join("revert.sh");
+    let socket = kanshi_socket(&sway);
+    let settings = Settings {
+        revert_file: Some(revert.clone()),
+        restore_program: Some(env!("CARGO_BIN_EXE_outlay").into()),
+        kanshi: Some(Arc::new(socket.clone()) as Arc<dyn KanshiCtl>),
+        kanshi_config: Some(config.clone()),
+        ..Settings::default()
+    };
+    let press = |s: &mut Session, script: &str, now: Instant| {
+        for key in common::keys(script) {
+            s.handle_event(&Event::Key(key), now);
+        }
+        s.perform(&mut NoInput);
+    };
+    // HEADLESS-2 to 150 %, then rotated, through kanshi: asked, applied, countdown.
+    let apply = |s: &mut Session| {
+        let now = s.app.now;
+        press(s, "2>>o", now);
+        press(s, "a", now);
+        assert!(
+            matches!(s.app.mode, UiMode::ConfirmApply(_)),
+            "{:?}",
+            s.app.mode
+        );
+        press(s, "<Enter>", now);
+        let UiMode::KanshiHolds(plan) = &s.app.mode else {
+            panic!("no kanshi question: {:?}\n{}", s.app.mode, kanshi.log())
+        };
+        assert_eq!(plan.profile, "desk");
+        assert_eq!(plan.old, DESK_FULL);
+        press(s, "<Enter>", now);
+        let UiMode::Countdown(c) = s.app.mode else {
+            panic!("no countdown: {:?}\n{}", s.app.mode, kanshi.log())
+        };
+        let saved = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            saved.contains("\toutput HEADLESS-2 enable mode --custom 1280x720 position 0,0 scale 1.5 transform 270\n"),
+            "{saved}"
+        );
+        assert_eq!(
+            sway.rect("HEADLESS-2"),
+            (0, 0, 480, 853),
+            "{}",
+            kanshi.log()
+        );
+        assert_eq!(sway.rect("HEADLESS-1"), (480, 0, 1280, 720));
+        let script = std::fs::read_to_string(&revert).unwrap();
+        assert!(script.contains("--kanshi-undo"), "{script}");
+        c
+    };
+
+    // No answer: kanshi's old config is back, and kanshi applied it again.
+    let app = App::new(before.clone(), Options::default());
+    let mut session = Session::new(
+        app,
+        &backend,
+        settings.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let c = apply(&mut session);
+    session.tick(c.deadline + Duration::from_millis(1));
+    session.perform(&mut NoInput);
+    assert_eq!(session.app.mode, UiMode::Normal);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), DESK_FULL);
+    assert_eq!(backend.query().unwrap(), before, "{}", kanshi.log());
+    assert_eq!(sway.rect("HEADLESS-2"), (0, 0, 1280, 720));
+    assert_eq!(socket.status().unwrap().current.as_deref(), Some("desk"));
+
+    // Kept: the profile holds the new layout, and kanshi still names it.
+    let app = App::new(before.clone(), Options::default());
+    let mut session = Session::new(app, &backend, settings, Arc::new(AtomicBool::new(false)));
+    let c = apply(&mut session);
+    press(&mut session, "y", c.blocked_until);
+    assert_eq!(session.app.mode, UiMode::Normal);
+    assert!(session.kept);
+    assert_eq!(session.app.profile.as_deref(), Some("desk"));
+    assert_ne!(std::fs::read_to_string(&config).unwrap(), DESK_FULL);
+    assert_eq!(sway.rect("HEADLESS-2"), (0, 0, 480, 853));
+    assert_eq!(socket.status().unwrap().current.as_deref(), Some("desk"));
+}
+
 /// Up to wlroots 0.20.2, a client that bound while a custom-mode head was off aborts the
 /// compositor when it turns that head on again while another client still holds the head's old
 /// virtual mode. `revert.sh` runs `outlay restore`, such a client, so the panic hook hangs up
@@ -591,7 +802,11 @@ fn hanging_up_first_lets_revert_sh_turn_a_custom_mode_head_back_on() {
     let before = backend.query().unwrap();
     let script = sway.runtime.join("revert.sh");
     let program = std::path::Path::new(env!("CARGO_BIN_EXE_outlay"));
-    std::fs::write(&script, outlay::wayland::revert_script(program, &before)).unwrap();
+    std::fs::write(
+        &script,
+        outlay::wayland::revert_script(program, &before, None),
+    )
+    .unwrap();
     // The editor turns HEADLESS-2 off and still holds its virtual mode.
     assert!(
         backend

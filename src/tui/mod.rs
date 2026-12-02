@@ -199,6 +199,7 @@ pub fn confine(
         settings.revert_file = None;
         settings.hooks.clear();
         settings.wm = None;
+        settings.kanshi = None;
     }
     (options, settings)
 }

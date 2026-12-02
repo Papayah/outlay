@@ -41,6 +41,8 @@ pub struct Decision {
     pub layout: Layout,
     /// What the layout changed to fit, and the fail-safe.
     pub notes: Vec<String>,
+    /// Wayland: kanshi, not outlay, switches profiles.
+    pub kanshi: bool,
 }
 
 impl Decision {
@@ -48,6 +50,7 @@ impl Decision {
     pub fn summary(&self) -> String {
         let mut text = match &self.profile {
             Some(name) => format!("{name} fits."),
+            None if self.kanshi => "kanshi switches profiles on Wayland.".to_owned(),
             None => "No profile fits.".to_owned(),
         };
         if !self.others.is_empty() {
@@ -113,6 +116,7 @@ pub fn decide(snap: &Snapshot, profiles: &[Stored]) -> Decision {
         others,
         layout,
         notes,
+        kanshi: snap.caps.kind == Kind::Wayland,
     }
 }
 
