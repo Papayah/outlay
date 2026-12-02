@@ -5,6 +5,7 @@ pub mod capture;
 pub mod client;
 pub mod command;
 pub mod kanshi;
+pub mod kanshictl;
 
 pub use client::WlrBackend;
 

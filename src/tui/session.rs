@@ -23,10 +23,12 @@ use crate::model::validate::Severity;
 use crate::model::{Kind, Snapshot};
 use crate::profiles::ProfileStore;
 use crate::wayland;
+use crate::wayland::kanshictl::KanshiCtl;
 use crate::wm::{Focus, Wm};
 use crate::xrandr::command;
 
 use super::app::{App, ApplyRequest, Effect, Message, ProfileItem, RevertReason, SavePlan, UiMode};
+use super::keys::{Action, Context};
 
 /// Where input comes from, as far as the session cares: after an apply returns, keys pressed
 /// while the screens were dark are thrown away.
@@ -56,6 +58,14 @@ pub struct Settings {
     /// The window manager (i3 or sway) that gets the keyboard focus back after each change to
     /// the screens. Never set for a simulated backend.
     pub wm: Option<Wm>,
+    /// kanshi's control socket (Wayland): when kanshi's profile holds the displays, the
+    /// compositor may keep kanshi's settings over outlay's. Never set for a simulated backend.
+    pub kanshi: Option<Arc<dyn KanshiCtl>>,
+    /// Whether to offer to apply a layout the compositor ignored through kanshi's profile.
+    /// `outlay apply` does not ask.
+    pub ask_kanshi: bool,
+    /// How long the displays may take to settle after kanshi applied a profile.
+    pub kanshi_settle: Duration,
 }
 
 impl Default for Settings {
@@ -69,6 +79,9 @@ impl Default for Settings {
             kanshi_config: None,
             restore_program: None,
             wm: None,
+            kanshi: None,
+            ask_kanshi: true,
+            kanshi_settle: Duration::from_secs(3),
         }
     }
 }
@@ -468,6 +481,14 @@ impl<'a> Session<'a> {
             } else {
                 self.arm_panic_revert(None);
                 problems.push("Nothing changed.".to_owned());
+                // An apply that went through and changed nothing: the compositor may keep the
+                // settings of the program that set the displays first.
+                if !failed_run
+                    && before.caps.kind == Kind::Wayland
+                    && let Some(name) = self.kanshi_holder()
+                {
+                    problems.extend(self.kanshi_hint(&name));
+                }
             }
             self.app.report("Apply failed", problems);
             return;
@@ -529,6 +550,42 @@ impl<'a> Session<'a> {
             let _ = wm.focus(&focus);
         }
         failures
+    }
+
+    /// The kanshi profile that holds the displays, if kanshi runs and has applied one. A
+    /// compositor that builds its monitor rules from the first output-management program's
+    /// settings (Hyprland does) keeps that profile's over an apply's.
+    fn kanshi_holder(&self) -> Option<String> {
+        self.settings.kanshi.as_ref()?.status().ok()?.current
+    }
+
+    /// Why an apply that went through changed nothing while kanshi's profile `name` holds the
+    /// displays, and how to get the layout through kanshi.
+    fn kanshi_hint(&self, name: &str) -> Vec<String> {
+        let mut lines = vec![format!(
+            "kanshi's profile `{name}` holds these displays: kanshi set them first, and the \
+             compositor keeps the first program's settings (Hyprland does)."
+        )];
+        lines.push(match &self.app.profile {
+            Some(other) if other != name => {
+                format!("Run `kanshictl switch {other}` to let kanshi apply it.")
+            }
+            // A switch to the profile kanshi has applied does nothing; a reload applies it again.
+            Some(_) => format!("Run `kanshictl reload` to let kanshi apply `{name}` as saved."),
+            None => {
+                let save = self
+                    .app
+                    .keymap
+                    .key_for(Context::Normal, Action::Save)
+                    .map(|key| format!(" ({key})"))
+                    .unwrap_or_default();
+                format!(
+                    "Save the layout into `{name}`{save}, then run `kanshictl reload` to let \
+                     kanshi apply it."
+                )
+            }
+        });
+        lines
     }
 
     /// What has the keyboard focus (a window or a workspace), if the window manager says.
