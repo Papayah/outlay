@@ -17,17 +17,20 @@ use base64::engine::general_purpose::STANDARD;
 use ratatui::crossterm::event::Event;
 
 use crate::backend::{Backend, Plan, Verdict};
-use crate::files::{line_diff, write_atomic_unsynced};
+use crate::files::{line_diff, write_atomic, write_atomic_unsynced};
 use crate::model::layout::{restore_mismatches, unplugged};
 use crate::model::validate::Severity;
 use crate::model::{Kind, Snapshot};
 use crate::profiles::ProfileStore;
 use crate::wayland;
-use crate::wayland::kanshictl::KanshiCtl;
+use crate::wayland::kanshi;
+use crate::wayland::kanshictl::{CtlError, KanshiCtl, Status, put_back, settle};
 use crate::wm::{Focus, Wm};
 use crate::xrandr::command;
 
-use super::app::{App, ApplyRequest, Effect, Message, ProfileItem, RevertReason, SavePlan, UiMode};
+use super::app::{
+    App, ApplyRequest, Effect, KanshiPlan, Message, ProfileItem, RevertReason, SavePlan, UiMode,
+};
 use super::keys::{Action, Context};
 
 /// Where input comes from, as far as the session cares: after an apply returns, keys pressed
@@ -99,12 +102,31 @@ pub fn default_revert_file() -> Option<PathBuf> {
     dirs::state_dir().map(|d| d.join("outlay").join("revert.sh"))
 }
 
+/// The copy of kanshi's config that `revert.sh` puts back, beside `revert.sh`.
+pub const KANSHI_BACKUP: &str = "kanshi-config.bak";
+
 /// An apply waiting for its answer.
 struct Applied {
     /// The live state just before the apply; the revert restores it.
     before: Snapshot,
     /// The state read back after it.
     after: Snapshot,
+    /// What the apply changed in kanshi's config, when it went through kanshi.
+    kanshi: Option<KanshiUndo>,
+}
+
+/// What an apply through kanshi wrote into kanshi's config, so a revert can put it back.
+struct KanshiUndo {
+    /// The file outlay wrote.
+    file: PathBuf,
+    /// What it held before.
+    old: String,
+    /// What outlay wrote.
+    new: String,
+    /// The profile the layout went into.
+    profile: String,
+    /// The copy of `old` that `revert.sh` puts back, when there is a `revert.sh`.
+    backup: Option<PathBuf>,
 }
 
 /// A revert that did not bring back the state from before the apply.
@@ -269,6 +291,7 @@ impl<'a> Session<'a> {
                 Effect::OpenProfile(name) => self.open_profile(&name),
                 Effect::SaveProfile(name) => self.save_profile(&name),
                 Effect::WriteProfile(plan) => self.write_profile(&plan),
+                Effect::ApplyThroughKanshi(plan) => self.apply_through_kanshi(*plan, input),
             }
         }
     }
@@ -461,6 +484,7 @@ impl<'a> Session<'a> {
                 let applied = Applied {
                     before: before.clone(),
                     after: before,
+                    kanshi: None,
                 };
                 self.revert_after_failure(applied, focused, &mut problems);
                 self.app.report("Apply failed", problems);
@@ -477,6 +501,7 @@ impl<'a> Session<'a> {
                 let applied = Applied {
                     before,
                     after: after.clone(),
+                    kanshi: None,
                 };
                 self.revert_after_failure(applied, focused, &mut problems);
             } else {
@@ -486,16 +511,43 @@ impl<'a> Session<'a> {
                 // settings of the program that set the displays first.
                 if !failed_run
                     && before.caps.kind == Kind::Wayland
-                    && let Some(name) = self.kanshi_holder()
+                    && let Some(status) = self.kanshi_status()
+                    && let Some(name) = status.current.clone()
                 {
+                    let mut why = None;
+                    if self.settings.ask_kanshi {
+                        match self.kanshi_plan(&status, &name, &request, &before) {
+                            Ok(plan) => {
+                                self.app.confirm_kanshi(plan);
+                                return;
+                            }
+                            Err(reason) => {
+                                why = Some(format!(
+                                    "outlay cannot apply it through kanshi: {reason}."
+                                ));
+                            }
+                        }
+                    }
                     problems.extend(self.kanshi_hint(&name));
+                    problems.extend(why);
                 }
             }
             self.app.report("Apply failed", problems);
             return;
         }
 
-        self.applied = Some(Applied { before, after });
+        let applied = Applied {
+            before,
+            after,
+            kanshi: None,
+        };
+        self.start_countdown(applied, focused, input);
+    }
+
+    /// An apply checked out: runs the hooks, gives the focus back to `focused`, and starts the
+    /// countdown (or keeps the layout at once).
+    fn start_countdown(&mut self, applied: Applied, focused: Option<Focus>, input: &mut dyn Input) {
+        self.applied = Some(applied);
         // Redraw the wallpaper first, so the layout is judged as it will look.
         let failures = self.redraw(focused);
         // The countdown and its input block start once the hooks are done.
@@ -513,6 +565,272 @@ impl<'a> Session<'a> {
             }
         }
         self.warn(&failures);
+    }
+
+    /// Whether saving the ignored layout into kanshi's profile `name` and reloading kanshi can
+    /// get it through, and what that would write. `Err` says why not, as a clause.
+    fn kanshi_plan(
+        &self,
+        status: &Status,
+        name: &str,
+        request: &ApplyRequest,
+        before: &Snapshot,
+    ) -> Result<KanshiPlan, String> {
+        if let Some(pending) = &status.pending
+            && pending != name
+        {
+            return Err(format!("kanshi is busy applying `{pending}`"));
+        }
+        let main = self
+            .settings
+            .kanshi_config
+            .as_deref()
+            .ok_or("no kanshi config is set")?;
+        let shown = tilde(main);
+        // kanshi numbers profiles without a name with a counter that never goes back, so the
+        // name it reports need not be the one outlay counts.
+        if name.starts_with("<anonymous profile") {
+            return Err(format!(
+                "`{name}` has no name in the config, and kanshi numbers such profiles anew on \
+                 every reload"
+            ));
+        }
+        let config = kanshi::read(main).map_err(|err| format!("could not read {shown}: {err}"))?;
+        if let Some(problem) = config.problems.first() {
+            return Err(format!(
+                "kanshi would reject {shown}: {}",
+                problem.trim_end_matches('.')
+            ));
+        }
+        let Some(at) = config.profiles.iter().position(|b| b.name == name) else {
+            return Err(format!(
+                "{shown} has no profile `{name}`, so kanshi may read another file"
+            ));
+        };
+        if !config.profiles[at].holds(before) {
+            return Err(format!(
+                "`{name}` in {shown} does not fit these displays, so kanshi may read another file"
+            ));
+        }
+        // A reload applies the first profile that fits. outlay does not read the criteria of
+        // `...output` lines, so it leaves the profiles that have them to kanshi.
+        if let Some(other) = config.profiles[..at]
+            .iter()
+            .find(|b| !b.any_number && b.holds(before))
+        {
+            return Err(format!("kanshi would pick `{}` after a reload", other.name));
+        }
+        let save = ProfileStore::Kanshi(main.to_owned())
+            .save(name, &request.layout, before)
+            .map_err(|err| err.to_string())?;
+        let old = save
+            .old
+            .ok_or_else(|| format!("could not read {}", tilde(&save.path)))?;
+        Ok(KanshiPlan {
+            profile: name.to_owned(),
+            save: SavePlan {
+                diff: line_diff(&old, &save.text),
+                name: save.name,
+                path: save.path,
+                text: save.text,
+            },
+            old,
+            request: request.clone(),
+        })
+    }
+
+    /// Saves the layout into kanshi's profile, has kanshi reload its config, and checks what
+    /// came out; then the countdown runs as after a direct apply. A failure puts the config back.
+    fn apply_through_kanshi(&mut self, plan: KanshiPlan, input: &mut dyn Input) {
+        let KanshiPlan {
+            profile,
+            save,
+            old,
+            request,
+        } = plan;
+        let shown = tilde(&save.path);
+        let Some(ctl) = self.settings.kanshi.clone() else {
+            let line = "outlay has no way to talk to kanshi.".to_owned();
+            self.app.report("Apply failed", vec![line]);
+            return;
+        };
+        let before = match self.backend.requery() {
+            Ok(snap) => snap,
+            Err(err) => {
+                self.app.report(
+                    "Apply failed",
+                    vec![format!("Could not read the live state: {err:#}")],
+                );
+                return;
+            }
+        };
+        match std::fs::read_to_string(&save.path) {
+            Ok(now) if now == old => {}
+            Ok(_) => {
+                self.app.report(
+                    "Apply failed",
+                    vec![
+                        "kanshi's config changed since the question; nothing was written."
+                            .to_owned(),
+                    ],
+                );
+                return;
+            }
+            Err(err) => {
+                self.app.report(
+                    "Apply failed",
+                    vec![format!(
+                        "Could not read {shown}: {err}. Nothing was written."
+                    )],
+                );
+                return;
+            }
+        }
+
+        // The copy of the config and the `revert.sh` that puts it back, before it changes.
+        let mut backup = None;
+        if let Some(revert) = self.settings.revert_file.clone() {
+            let copy = revert.with_file_name(KANSHI_BACKUP);
+            let program = self.settings.restore_program.clone();
+            let text = wayland::revert_script(
+                &program.unwrap_or_else(|| PathBuf::from("outlay")),
+                &before,
+                Some((&save.path, &copy)),
+            );
+            let written = write_atomic(&copy, &old, 0o644)
+                .map_err(|err| (copy.clone(), err))
+                .and_then(|()| {
+                    write_atomic_unsynced(&revert, &text, 0o755)
+                        .map_err(|err| (revert.clone(), err))
+                });
+            if let Err((path, err)) = written {
+                self.app.report(
+                    "Apply failed",
+                    vec![format!(
+                        "Could not write {}: {err}. Nothing was written to {shown}.",
+                        path.display()
+                    )],
+                );
+                return;
+            }
+            self.arm_panic_revert(Some(revert));
+            backup = Some(copy);
+        }
+        if let Err(err) = write_atomic(&save.path, &save.text, 0o644) {
+            self.arm_panic_revert(None);
+            self.app.report(
+                "Apply failed",
+                vec![format!(
+                    "Could not write {shown}: {err}. Nothing was applied."
+                )],
+            );
+            return;
+        }
+        let undo = KanshiUndo {
+            file: save.path,
+            old,
+            new: save.text,
+            profile: profile.clone(),
+            backup,
+        };
+
+        let focused = self.focused();
+        let reloaded = ctl.reload();
+        // Keys pressed while the screens were dark must not answer the countdown.
+        input.drain();
+        // kanshi answers once the compositor took the profile, which may show a moment later.
+        let wait = if reloaded.is_ok() {
+            self.settings.kanshi_settle
+        } else {
+            Duration::ZERO
+        };
+        let settled = settle(self.backend, wait, &|s| {
+            request.layout.mismatches(s).is_empty()
+        });
+        let current = ctl.status().map(|s| s.current);
+
+        let mut problems = Vec::new();
+        match (&reloaded, &current) {
+            (Err(err), _) => problems.push(reload_failure(err)),
+            (Ok(()), Ok(Some(name))) if *name == profile => {}
+            (Ok(()), Ok(Some(other))) => {
+                problems.push(format!("kanshi applied `{other}` instead of `{profile}`."));
+            }
+            (Ok(()), Ok(None)) => problems.push("kanshi applied no profile.".to_owned()),
+            (Ok(()), Err(err)) => {
+                problems.push(format!(
+                    "Could not ask kanshi which profile it applied: {err}."
+                ));
+            }
+        }
+        let after = match settled {
+            Ok((after, true)) if problems.is_empty() => {
+                let applied = Applied {
+                    before,
+                    after,
+                    kanshi: Some(undo),
+                };
+                self.start_countdown(applied, focused, input);
+                return;
+            }
+            Ok((after, done)) => {
+                // After a failed reload, the layout cannot have come out as asked.
+                if !done && reloaded.is_ok() {
+                    problems.push("The layout did not come out as asked:".to_owned());
+                    let mismatches = request.layout.mismatches(&after);
+                    problems.extend(mismatches.iter().map(|m| format!("  {m}")));
+                }
+                Some(after)
+            }
+            Err(err) => {
+                problems.push(format!("Could not read the state back: {err:#}"));
+                None
+            }
+        };
+
+        // Assume the worst when the state could not be read: something changed.
+        let changed = after.as_ref() != Some(&before);
+        let held = reloaded.is_ok() && matches!(&current, Ok(Some(name)) if *name == profile);
+        let applied = Applied {
+            after: after.unwrap_or_else(|| before.clone()),
+            before,
+            kanshi: Some(undo),
+        };
+        let reverted = self.revert_quietly(applied);
+        let failures = if changed {
+            self.redraw(focused)
+        } else {
+            Vec::new()
+        };
+        match reverted {
+            Ok((snap, notes)) => {
+                self.app.adopt(snap);
+                problems.push(if changed {
+                    "Reverted to the previous layout.".to_owned()
+                } else {
+                    "Nothing changed.".to_owned()
+                });
+                problems.extend(notes);
+            }
+            Err(failure) => {
+                if let Some(snap) = failure.snap {
+                    self.app.adopt(snap);
+                }
+                problems.extend(failure.lines);
+            }
+        }
+        // kanshi applied the profile and the displays did not move: the compositor keeps the
+        // settings of a program that set them before this kanshi, such as another kanshi (a
+        // kanshi that starts takes the control socket over).
+        if held && !changed {
+            problems.push(
+                "Another program may have set these displays before this kanshi \
+                 (`pgrep -a kanshi`)."
+                    .to_owned(),
+            );
+        }
+        problems.extend(failures);
+        self.app.report("Apply failed", problems);
     }
 
     /// The automatic revert after a failed apply that changed the screens; what happened goes
@@ -553,11 +871,11 @@ impl<'a> Session<'a> {
         failures
     }
 
-    /// The kanshi profile that holds the displays, if kanshi runs and has applied one. A
-    /// compositor that builds its monitor rules from the first output-management program's
-    /// settings (Hyprland does) keeps that profile's over an apply's.
-    fn kanshi_holder(&self) -> Option<String> {
-        self.settings.kanshi.as_ref()?.status().ok()?.current
+    /// What kanshi says it has applied, if kanshi runs. A compositor that builds its monitor
+    /// rules from the first output-management program's settings (Hyprland does) keeps the
+    /// current profile's over an apply's.
+    fn kanshi_status(&self) -> Option<Status> {
+        self.settings.kanshi.as_ref()?.status().ok()
     }
 
     /// Why an apply that went through changed nothing while kanshi's profile `name` holds the
@@ -614,6 +932,31 @@ impl<'a> Session<'a> {
         &mut self,
         applied: Applied,
     ) -> Result<(Snapshot, Vec<String>), RevertFailure> {
+        // What the undo of kanshi's config says, before what the restore says.
+        let mut notes = Vec::new();
+        if let Some(undo) = &applied.kanshi {
+            match self.put_kanshi_back(undo) {
+                Ok(()) => {
+                    notes.push("Put kanshi's config back and reloaded it.".to_owned());
+                    let back = settle(self.backend, self.settings.kanshi_settle, &|s| {
+                        restore_mismatches(&applied.before, s).is_empty()
+                    });
+                    if let Ok((snap, true)) = back {
+                        self.arm_panic_revert(None);
+                        notes.extend(unplugged_notes(&applied.before, &snap));
+                        return Ok((snap, notes));
+                    }
+                    // kanshi did not bring the old layout back: the direct restore follows.
+                }
+                Err(Undo::Left(lines)) => {
+                    return Err(RevertFailure {
+                        lines,
+                        snap: self.backend.requery().ok(),
+                    });
+                }
+                Err(Undo::Failed(lines)) => notes.extend(lines),
+            }
+        }
         let outcome = self.backend.apply(&Plan::restore(&applied.before));
         let after = self.backend.requery();
         let (mut lines, snap) = match (outcome, after) {
@@ -621,10 +964,7 @@ impl<'a> Session<'a> {
                 let mismatches = restore_mismatches(&applied.before, &snap);
                 if mismatches.is_empty() {
                     self.arm_panic_revert(None);
-                    let notes = unplugged(&applied.before, &snap)
-                        .iter()
-                        .map(|name| format!("{name} was unplugged, so it is not back."))
-                        .collect();
+                    notes.extend(unplugged_notes(&applied.before, &snap));
                     return Ok((snap, notes));
                 }
                 let mut lines = vec!["The revert did not restore everything:".to_owned()];
@@ -648,7 +988,44 @@ impl<'a> Session<'a> {
         if let Some(path) = &self.settings.revert_file {
             lines.push(format!("Run {} to restore it.", path.display()));
         }
-        Err(RevertFailure { lines, snap })
+        notes.append(&mut lines);
+        Err(RevertFailure { lines: notes, snap })
+    }
+
+    /// Puts kanshi's config back as it was before the apply wrote it, and has kanshi reload it.
+    /// A file changed since is left alone.
+    fn put_kanshi_back(&self, undo: &KanshiUndo) -> Result<(), Undo> {
+        let shown = tilde(&undo.file);
+        let by_hand = |lines: &mut Vec<String>| {
+            if let Some(backup) = &undo.backup {
+                lines.push(format!(
+                    "Its text from before the apply is in {}.",
+                    backup.display()
+                ));
+            }
+        };
+        if std::fs::read_to_string(&undo.file).ok().as_deref() != Some(undo.new.as_str()) {
+            let mut lines = vec![format!(
+                "{shown} changed since outlay wrote it, so outlay left it as it is."
+            )];
+            by_hand(&mut lines);
+            return Err(Undo::Left(lines));
+        }
+        let Some(ctl) = self.settings.kanshi.as_deref() else {
+            return Err(Undo::Failed(vec![
+                "outlay has no way to talk to kanshi.".to_owned(),
+            ]));
+        };
+        let Err(err) = put_back(ctl, &undo.file, &undo.old) else {
+            return Ok(());
+        };
+        let mut lines = vec![format!("{err:#}.")];
+        if std::fs::read_to_string(&undo.file).ok().as_deref() == Some(undo.old.as_str()) {
+            lines.push("Run `kanshictl reload` to let kanshi read it.".to_owned());
+        } else {
+            by_hand(&mut lines);
+        }
+        Err(Undo::Failed(lines))
     }
 
     fn revert(&mut self, reason: RevertReason) {
@@ -692,6 +1069,44 @@ impl<'a> Session<'a> {
         self.kept = true;
         // Nothing changes on the screens, so the hooks do not run again.
         self.app.kept(applied.after);
+        if let Some(undo) = applied.kanshi {
+            self.app.say(
+                Severity::Info,
+                format!(
+                    "Kept the new layout; it is saved in kanshi's profile `{}`.",
+                    undo.profile
+                ),
+            );
+            self.app.profile = Some(undo.profile);
+        }
+    }
+}
+
+/// Why kanshi's config could not be put back.
+enum Undo {
+    /// The file changed since outlay wrote it, so it was left alone.
+    Left(Vec<String>),
+    /// It could not be written, or kanshi did not reload it.
+    Failed(Vec<String>),
+}
+
+/// One note per display that `before` had and `after` lacks.
+fn unplugged_notes(before: &Snapshot, after: &Snapshot) -> Vec<String> {
+    unplugged(before, after)
+        .iter()
+        .map(|name| format!("{name} was unplugged, so it is not back."))
+        .collect()
+}
+
+/// Why a reload through kanshi failed, as a sentence.
+fn reload_failure(err: &CtlError) -> String {
+    match err {
+        CtlError::Refused(name) => format!(
+            "kanshi refused the reload: {}.",
+            name.rsplit('.').next().unwrap_or(name)
+        ),
+        CtlError::NotRunning => "kanshi is not running any more.".to_owned(),
+        CtlError::Io(err) => format!("Could not talk to kanshi: {err}."),
     }
 }
 

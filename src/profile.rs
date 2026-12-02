@@ -99,6 +99,15 @@ pub fn apply(cli: &Cli, config: &Config, backend: &dyn Backend, name: &str) -> R
     carry_out(app, plan, backend, settings, signal)
 }
 
+/// The settings `outlay apply` runs its session with: it only says when kanshi's profile holds
+/// the displays; it does not offer to go through it.
+pub fn apply_settings(settings: Settings) -> Settings {
+    Settings {
+        ask_kanshi: false,
+        ..settings
+    }
+}
+
 /// Applies `app.layout` with `plan` through a [`Session`]: verified, the hooks run, and reverted
 /// unless kept. A countdown on the terminal asks unless `settings.revert_seconds` is 0.
 pub(crate) fn carry_out(
@@ -108,12 +117,7 @@ pub(crate) fn carry_out(
     settings: Settings,
     signal: Arc<AtomicBool>,
 ) -> Result<()> {
-    // `outlay apply` only says when kanshi's profile holds the displays; it does not offer to
-    // go through it.
-    let settings = Settings {
-        ask_kanshi: false,
-        ..settings
-    };
+    let settings = apply_settings(settings);
     let seconds = settings.revert_seconds;
     let mut session = Session::new(app, backend, settings, signal);
     let layout = session.app.layout.clone();
