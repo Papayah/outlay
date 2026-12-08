@@ -1026,4 +1026,40 @@ Each entry: symptom → cause → the fix that worked. Append new ones; keep ent
   `hyprctl reload`). Hyprland's own debug log only starts at login, with
   `hl.config({ debug = { disable_logs = false } })` in its config; setting it at run time logs
   nothing.
+- **Later (2026-12-08):** for the apply through kanshi the cause is in the next entry: the
+  display did change, and outlay undid it. Look at the screen or at the bar's log before you
+  trust "Nothing changed".
+
+## Hyprland turns or moves a display and tells a bound output manager nothing
+
+- **Symptom:** the editor applies a rotation or a move through kanshi. The display turns, and
+  three seconds later it turns back: `Apply failed … DP-6 is 90 (left) instead of normal. …
+  Nothing changed. Put kanshi's config back and reloaded it.` waybar's log has both changes
+  (`Bar configured (width: 1906, …) for output: DP-6`, then `(width: 1080, …)`), within 30 ms
+  and 3 s after `revert.sh` was written. Hyprland 0.57.2, kanshi 1.9.0.
+- **Cause:** a rule that differs only in position, transform, colour settings or reserved area
+  is a `COMPARISON_SOFT_MISMATCH` (`CMonitorRule::compare`), which
+  `CMonitorRuleManager::ensureMonitorStatus` hands to `CMonitor::applyMonitorRuleSoft`. That
+  path does not emit `modeChanged`, the only signal `COutputHead::updateMode` listens to
+  (`src/protocols/OutputManagement.cpp`), so a manager that is already bound gets `succeeded`
+  and no new `position` or `transform`. A manager bound afterwards gets every head as it is
+  (`sendAllData`). outlay read the old state on its long-lived connection, saw no change and
+  put kanshi's config back. A change of mode, scale or on/off takes the full path and is
+  reported. Hyprland's `main` (2026-12-07) emits `modeChanged` at the end of
+  `applyMonitorRuleSoft`; 0.57.2 is the newest release and does not.
+- **Fix:** `WlrBackend` knows Hyprland by its `hyprland_*` globals and takes every snapshot
+  through a second connection that it closes at once (`read_afresh` in `src/wayland/client.rs`;
+  `a_new_connection_reads_what_the_first_one_applied` runs it against headless sway). The first
+  connection stays for the applies: Hyprland keeps a layout only while the client that set it
+  is connected. It is not done on other compositors: see "The wlroots abort, from the panic
+  hook" for what a second client can do there.
+- **Check without changing a display:** `WAYLAND_DEBUG=1 outlay list 2>&1 | grep -c
+  'bind(.*zwlr_output_manager_v1'` prints 2 on Hyprland and 1 elsewhere. To read the source:
+  the sparse clone of "On Hyprland an apply succeeds…", plus `src/output` (`Monitor.cpp`).
+- **Do not start a second Hyprland to test this.** 0.57.2 has no headless-only switch: its
+  backends are headless, DRM if available, and Wayland as the fallback (`src/Compositor.cpp`),
+  so without `WAYLAND_DISPLAY` it goes for the real screens. Once it has a session it runs
+  `systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE …`, which
+  points the user's services at the test instance. With `WAYLAND_DISPLAY` it nests in a
+  window: ask first.
 

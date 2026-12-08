@@ -8,11 +8,17 @@
 //! changes, so a virtual mode (a custom one, which wlroots advertises as a mode object of its
 //! own) is never sent back. The same goes for the mode of an enabled head that names no current
 //! one (Hyprland, on a mode outside its list): outlay assumes one and leaves it alone.
+//!
+//! Hyprland tells a manager that is already bound about a change only when the change needs a
+//! modeset: it turns or moves a display and sends that manager nothing (0.57.2). A manager bound
+//! afterwards gets every head as it is. So on Hyprland each read goes through a second
+//! connection that is closed again at once ([`WlrBackend::read_afresh`]). The first connection
+//! stays for the applies: Hyprland keeps a layout only while the client that set it is connected.
 
 use std::collections::HashMap;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -129,6 +135,55 @@ pub struct WlrBackend {
     socket: UnixStream,
     /// Which backend [`LIVE`] belongs to.
     id: usize,
+    /// The compositor's socket, for [`WlrBackend::read_afresh`].
+    path: PathBuf,
+    /// The compositor keeps some changes from a manager that is already bound (Hyprland), so
+    /// every read goes through a new connection.
+    quiet: bool,
+}
+
+/// Whether these globals are Hyprland's: its own protocols are all named `hyprland_…`.
+fn is_hyprland<'a>(mut interfaces: impl Iterator<Item = &'a str>) -> bool {
+    interfaces.any(|name| name.starts_with("hyprland_"))
+}
+
+/// Binds the output manager on `stream` and reads the heads up to their first `done`. Also
+/// says whether the compositor is Hyprland.
+fn bind(stream: UnixStream) -> Result<(Inner, bool), ConnectError> {
+    let conn = Connection::from_socket(stream)
+        .map_err(|err| ConnectError::NoCompositor(err.to_string()))?;
+    let (globals, mut queue) = registry_queue_init::<State>(&conn)
+        .map_err(|err| ConnectError::NoCompositor(err.to_string()))?;
+    let qh = queue.handle();
+    let manager = globals
+        .bind::<ZwlrOutputManagerV1, _, _>(&qh, 2..=4, ())
+        .map_err(|err| match err {
+            BindError::UnsupportedVersion => {
+                let version = globals.contents().with_list(|list| {
+                    list.iter()
+                        .find(|g| g.interface == ZwlrOutputManagerV1::interface().name)
+                        .map_or(0, |g| g.version)
+                });
+                ConnectError::TooOld(version)
+            }
+            BindError::NotPresent => ConnectError::NoOutputManagement,
+        })?;
+    let hyprland = globals
+        .contents()
+        .with_list(|list| is_hyprland(list.iter().map(|g| g.interface.as_str())));
+    let mut state = State::default();
+    // The heads and their first `done` follow the bind.
+    queue
+        .roundtrip(&mut state)
+        .map_err(|err| ConnectError::NoCompositor(err.to_string()))?;
+    Ok((
+        Inner {
+            queue,
+            state,
+            manager,
+        },
+        hyprland,
+    ))
 }
 
 /// The socket of the backend connected last, for [`hang_up`], with that backend's id. It is a
@@ -161,40 +216,32 @@ impl WlrBackend {
                 .map_err(|err| ConnectError::NoCompositor(err.to_string()))
         };
         let (socket, live) = (second()?, second()?);
-        let conn = Connection::from_socket(stream)
-            .map_err(|err| ConnectError::NoCompositor(err.to_string()))?;
-        let (globals, mut queue) = registry_queue_init::<State>(&conn)
-            .map_err(|err| ConnectError::NoCompositor(err.to_string()))?;
-        let qh = queue.handle();
-        let manager = globals
-            .bind::<ZwlrOutputManagerV1, _, _>(&qh, 2..=4, ())
-            .map_err(|err| match err {
-                BindError::UnsupportedVersion => {
-                    let version = globals.contents().with_list(|list| {
-                        list.iter()
-                            .find(|g| g.interface == ZwlrOutputManagerV1::interface().name)
-                            .map_or(0, |g| g.version)
-                    });
-                    ConnectError::TooOld(version)
-                }
-                BindError::NotPresent => ConnectError::NoOutputManagement,
-            })?;
-        let mut state = State::default();
-        // The heads and their first `done` follow the bind.
-        queue
-            .roundtrip(&mut state)
-            .map_err(|err| ConnectError::NoCompositor(err.to_string()))?;
+        let (inner, quiet) = bind(stream)?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, live));
         Ok(Self {
-            inner: Mutex::new(Inner {
-                queue,
-                state,
-                manager,
-            }),
+            inner: Mutex::new(inner),
             socket,
             id,
+            path: path.to_owned(),
+            quiet,
         })
+    }
+
+    /// Reads the outputs through a new connection, whose manager gets every head as it is now,
+    /// and closes it again. [`Backend::query`] does this by itself where it is needed (on
+    /// Hyprland); it is public for the tests.
+    #[doc(hidden)]
+    pub fn read_afresh(&self) -> Result<Snapshot> {
+        let lost = |why: String| anyhow!("Lost the connection to the compositor: {why}");
+        let stream = UnixStream::connect(&self.path).map_err(|err| lost(err.to_string()))?;
+        let (inner, _) = bind(stream).map_err(|err| match err {
+            ConnectError::NoCompositor(why) => lost(why),
+            ConnectError::NoOutputManagement | ConnectError::TooOld(_) => {
+                lost("it stopped reporting outputs.".to_owned())
+            }
+        })?;
+        inner.snapshot()
     }
 
     /// Ends this connection, as [`hang_up`] does for the one connected last.
@@ -524,7 +571,11 @@ fn report(head: &HeadState, modes: &HashMap<ObjectId, ModeState>) -> HeadReport 
 impl Backend for WlrBackend {
     fn query(&self) -> Result<Snapshot> {
         let mut inner = self.lock();
+        // Also where a lost connection shows.
         inner.sync()?;
+        if self.quiet {
+            return self.read_afresh();
+        }
         inner.snapshot()
     }
 
@@ -776,6 +827,22 @@ mod tests {
             "the listed mode is not the one it runs"
         );
         assert_eq!(running(&head(true)), Some((1920, 1080, 165_010)));
+    }
+
+    #[test]
+    fn hyprland_is_known_by_its_own_globals() {
+        let sway = [
+            "wl_compositor",
+            "zwlr_output_manager_v1",
+            "ext_idle_notifier_v1",
+        ];
+        assert!(!is_hyprland(sway.into_iter()));
+        let hyprland = [
+            "wl_compositor",
+            "zwlr_output_manager_v1",
+            "hyprland_ctm_control_manager_v1",
+        ];
+        assert!(is_hyprland(hyprland.into_iter()));
     }
 
     #[test]
