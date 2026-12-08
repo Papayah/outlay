@@ -25,7 +25,7 @@ use crate::profiles::ProfileStore;
 use crate::wayland;
 use crate::wayland::kanshi;
 use crate::wayland::kanshictl::{CtlError, KanshiCtl, Status, put_back, settle};
-use crate::wm::{Focus, Wm};
+use crate::wm::{Focus, Placed, Wm};
 use crate::xrandr::command;
 
 use super::app::{
@@ -58,9 +58,12 @@ pub struct Settings {
     /// The program a Wayland `revert.sh` runs (`PROGRAM restore -`): outlay itself. Unset, it
     /// is `outlay` on `PATH`.
     pub restore_program: Option<PathBuf>,
-    /// The window manager (i3 or sway) that gets the keyboard focus back after each change to
-    /// the screens. Never set for a simulated backend.
+    /// The window manager: i3 or sway gets the keyboard focus back after each change to the
+    /// screens, Hyprland can refit a window. Never set for a simulated backend.
     pub wm: Option<Wm>,
+    /// Whether the floating window an apply is asked in takes the same share of its screen
+    /// again after each change to the screens. Only the editor does that: it has a window.
+    pub refit: bool,
     /// kanshi's control socket (Wayland): when kanshi's profile holds the displays, the
     /// compositor may keep kanshi's settings over outlay's. Never set for a simulated backend.
     pub kanshi: Option<Arc<dyn KanshiCtl>>,
@@ -82,6 +85,7 @@ impl Default for Settings {
             kanshi_config: None,
             restore_program: None,
             wm: None,
+            refit: true,
             kanshi: None,
             ask_kanshi: true,
             kanshi_settle: Duration::from_secs(3),
@@ -151,6 +155,8 @@ pub struct Session<'a> {
     pub kept: bool,
     /// The `revert.sh` the panic hook runs, if it is armed.
     panic_revert: Option<PathBuf>,
+    /// The window the last apply was asked in, if it floats: where it was before that apply.
+    placed: Option<Placed>,
     /// How many reports had opened when the screen was last drawn.
     drawn_reports: u64,
 }
@@ -174,6 +180,7 @@ impl<'a> Session<'a> {
             quit: false,
             kept: false,
             panic_revert: None,
+            placed: None,
             drawn_reports: app_reports,
         }
     }
@@ -451,6 +458,7 @@ impl<'a> Session<'a> {
 
         // The window the apply was asked for in: the editor's, or the terminal of `outlay apply`.
         let focused = self.focused();
+        self.note_place();
         let outcome = self.backend.apply(&request.plan);
         // Keys pressed while the screens were dark must not answer the countdown.
         input.drain();
@@ -735,6 +743,7 @@ impl<'a> Session<'a> {
         };
 
         let focused = self.focused();
+        self.note_place();
         let reloaded = ctl.reload();
         // Keys pressed while the screens were dark must not answer the countdown.
         input.drain();
@@ -859,9 +868,15 @@ impl<'a> Session<'a> {
         problems.extend(failures);
     }
 
-    /// After the screens changed: runs the `post_apply` hooks, then gives the keyboard focus
-    /// back to `focused`, what had it before the change. Returns one message per hook failure.
+    /// After the screens changed: refits the window the apply was asked in, runs the
+    /// `post_apply` hooks, then gives the keyboard focus back to `focused`, what had it before
+    /// the change. Returns one message per hook failure.
     fn redraw(&mut self, focused: Option<Focus>) -> Vec<String> {
+        if let (Some(wm), Some(placed)) = (&self.settings.wm, &self.placed) {
+            // First, so the question is in sight while the hooks run. A window that is gone
+            // or a window manager that does not answer leaves the window as it is.
+            let _ = wm.refit(placed);
+        }
         let failures = run_hooks(&self.settings.hooks, self.settings.hook_timeout);
         if let (Some(wm), Some(focus)) = (&self.settings.wm, focused) {
             // A window that is gone or a window manager that does not answer only leaves the
@@ -910,6 +925,15 @@ impl<'a> Session<'a> {
     /// What has the keyboard focus (a window or a workspace), if the window manager says.
     fn focused(&self) -> Option<Focus> {
         self.settings.wm.as_ref()?.focused().ok()
+    }
+
+    /// Before a change to the screens: notes where the window with the focus is, if it floats
+    /// and the window manager says (Hyprland), for [`Session::redraw`] to refit it.
+    fn note_place(&mut self) {
+        self.placed = match &self.settings.wm {
+            Some(wm) if self.settings.refit => wm.placed().ok().flatten(),
+            _ => None,
+        };
     }
 
     /// Adds notes and hook failures to the status line, after what it already says.

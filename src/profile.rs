@@ -100,10 +100,11 @@ pub fn apply(cli: &Cli, config: &Config, backend: &dyn Backend, name: &str) -> R
 }
 
 /// The settings `outlay apply` runs its session with: it only says when kanshi's profile holds
-/// the displays; it does not offer to go through it.
+/// the displays; it does not offer to go through it. It has no window of its own to refit.
 pub fn apply_settings(settings: Settings) -> Settings {
     Settings {
         ask_kanshi: false,
+        refit: false,
         ..settings
     }
 }

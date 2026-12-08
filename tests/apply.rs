@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use common::wm::{FakeWm, GONE};
+use common::wm::{FakeHyprland, FakeWm, GONE};
 use common::{ix, keys, unplugged};
 use outlay::backend::{ApplyOutcome, Backend, FixtureBackend, Plan, Verdict};
 use outlay::model::Snapshot;
@@ -938,6 +938,152 @@ fn without_a_window_manager_the_apply_goes_on() {
     // Nothing listens on the socket.
     let settings = Settings {
         wm: Some(Wm::new(std::env::temp_dir().join("outlay-no-such-socket"))),
+        ..Settings::default()
+    };
+    let mut rig = Rig::new(&backend, settings);
+    rig.press("3<A-l>a<Enter>");
+    rig.countdown();
+    assert_eq!(rig.status(), "Simulated: nothing was sent to the displays.");
+}
+
+/// The editor runs in the fake Hyprland's floating window. Every apply, the revert's too,
+/// turns the window's screen.
+fn refit_rig<'a>(backend: &'a Fake, hypr: &FakeHyprland) -> Rig<'a> {
+    let settings = Settings {
+        wm: Some(hypr.wm()),
+        ..Settings::default()
+    };
+    Rig::new(backend, settings)
+}
+
+#[test]
+fn the_editors_window_takes_the_same_share_of_a_turned_screen() {
+    let hypr = FakeHyprland::start("turn");
+    let backend = Fake::demo().on_apply(hypr.turner());
+    let mut rig = refit_rig(&backend, &hypr);
+    rig.press("3<A-l>a<Enter>");
+    rig.countdown();
+    assert_eq!(
+        hypr.window(),
+        [2064, 71, 1632, 918],
+        "85% of the screen lying down, in the middle"
+    );
+    assert_eq!(
+        hypr.log(),
+        [
+            // Before the apply: the window and its screen.
+            "activewindow",
+            "monitors",
+            // After it.
+            "clients",
+            "monitors",
+            "resize 1632 918",
+            "move 2064 71"
+        ]
+    );
+
+    rig.press_at("y", rig.countdown().blocked_until);
+    assert_eq!(hypr.log().len(), 6, "keeping changes nothing");
+    assert_eq!(hypr.window(), [2064, 71, 1632, 918]);
+}
+
+#[test]
+fn a_revert_puts_the_editors_window_back() {
+    for how in ["n", "timeout", "signal", "exit"] {
+        let hypr = FakeHyprland::start(how);
+        let backend = Fake::demo().on_apply(hypr.turner());
+        let mut rig = refit_rig(&backend, &hypr);
+        rig.press("3<A-l>a<Enter>");
+        assert_eq!(hypr.window(), [2064, 71, 1632, 918], "{how}: the apply");
+        match how {
+            "n" => rig.press_at("n", rig.countdown().blocked_until),
+            "timeout" => {
+                // The user dragged the window aside to look at the layout.
+                hypr.set_window([1930, 10, 1632, 918]);
+                rig.wait_until(rig.countdown().deadline);
+            }
+            "signal" => {
+                rig.signal.store(true, Ordering::SeqCst);
+                rig.session.perform(&mut rig.input);
+            }
+            _ => rig.session.revert_if_waiting(),
+        }
+        assert_eq!(backend.calls().len(), 2, "{how} reverts");
+        assert_eq!(hypr.window(), [2001, 127, 918, 1632], "{how}: where it was");
+        assert_eq!(
+            hypr.log()[6..],
+            ["clients", "monitors", "resize 918 1632", "move 2001 127"],
+            "{how}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_apply_refits_only_when_the_screens_changed() {
+    let hypr = FakeHyprland::start("failed");
+    let backend = Fake::demo().on_apply(hypr.turner()).then(Next::Fails {
+        stderr: "xrandr: Configure crtc 2 failed\n",
+        changes: true,
+    });
+    let mut rig = refit_rig(&backend, &hypr);
+    rig.press("3<A-l>a<Enter>");
+    assert!(rig.message().starts_with("Apply failed"));
+    // The apply turned the screen and the revert turned it back: the window is where it was,
+    // so nothing is sent.
+    assert_eq!(
+        hypr.log(),
+        ["activewindow", "monitors", "clients", "monitors"]
+    );
+    assert_eq!(hypr.window(), [2001, 127, 918, 1632]);
+
+    let hypr = FakeHyprland::start("unchanged");
+    let backend = Fake::demo().then(Next::Fails {
+        stderr: "xrandr: cannot find mode\n",
+        changes: false,
+    });
+    let mut rig = refit_rig(&backend, &hypr);
+    rig.press("3<A-l>a<Enter>");
+    assert!(rig.message().contains("Nothing changed."));
+    assert_eq!(hypr.log(), ["activewindow", "monitors"], "nothing to refit");
+}
+
+#[test]
+fn only_the_editors_floating_window_is_refitted() {
+    // A tiled window is the window manager's business.
+    let hypr = FakeHyprland::start("tiled");
+    hypr.tile();
+    let backend = Fake::demo().on_apply(hypr.turner());
+    let mut rig = refit_rig(&backend, &hypr);
+    rig.press("3<A-l>a<Enter>");
+    rig.countdown();
+    assert_eq!(hypr.log(), ["activewindow"]);
+
+    // The window is closed while the countdown runs: the revert finds none.
+    let hypr = FakeHyprland::start("closed");
+    let backend = Fake::demo().on_apply(hypr.turner());
+    let mut rig = refit_rig(&backend, &hypr);
+    rig.press("3<A-l>a<Enter>");
+    hypr.close();
+    rig.session.revert_if_waiting();
+    assert_eq!(hypr.log()[6..], ["clients"]);
+
+    // `outlay apply` and `outlay watch` have no window of their own.
+    let hypr = FakeHyprland::start("apply");
+    let backend = Fake::demo().on_apply(hypr.turner());
+    let settings = apply_settings(Settings {
+        wm: Some(hypr.wm()),
+        ..Settings::default()
+    });
+    let mut rig = Rig::new(&backend, settings);
+    rig.press("3<A-l>a<Enter>");
+    rig.countdown();
+    assert!(hypr.log().is_empty(), "{:?}", hypr.log());
+
+    // Nothing listens on the socket.
+    let settings = Settings {
+        wm: Some(Wm::hyprland(
+            std::env::temp_dir().join("outlay-no-such-hyprland"),
+        )),
         ..Settings::default()
     };
     let mut rig = Rig::new(&backend, settings);

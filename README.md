@@ -147,6 +147,12 @@ sway, outlay puts the focus back where it was before each change (the window it 
 an apply), so `y` and `n` reach it. On other window managers, a `post_apply` command can do it,
 e.g. `xdotool windowactivate $WINDOWID` (if your terminal sets `WINDOWID`).
 
+A floating window keeps its size in pixels when its display is turned or gets another mode, so
+an editor that floats (a popup terminal) can end up larger than its display. On Hyprland (0.57,
+with a Lua config) outlay gives its own window the same share of the display again after each
+change: a centred popup that took 85% of an upright display takes 85% of it lying down, and is
+back where it was after a revert. Tiled and fullscreen windows are left to Hyprland.
+
 ![The countdown after an apply](docs/screenshots/countdown.png)
 
 ## Profiles
