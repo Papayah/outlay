@@ -1063,3 +1063,24 @@ Each entry: symptom → cause → the fix that worked. Append new ones; keep ent
   points the user's services at the test instance. With `WAYLAND_DISPLAY` it nests in a
   window: ask first.
 
+## Hyprland 0.57 with a Lua config: `dispatch` takes Lua, not the old dispatcher names
+
+- **Symptom:** `hyprctl dispatch resizewindowpixel exact 800 600,address:0x…` answers a Lua
+  error and "dispatch in lua is a shorthand for hl.dispatch(...)". With a hyprlang config the
+  same Hyprland answers "current config provider doesn't support dispatch".
+- **Cause:** `dispatchRequest` in `src/ipc/s1/Commands.cpp` (0.57.2) evaluates
+  `return hl.dispatch(ARGS)`. The dispatchers are Lua functions under `hl.dsp`
+  (`src/config/lua/bindings/LuaBindingsDispatchers.cpp`).
+- **Fix:** `hl.dsp.window.resize({ x = W, y = H, window = "address:0x…" })` and
+  `hl.dsp.window.move({ x = X, y = Y, window = "address:0x…" })`, sent as
+  `/dispatch hl.dsp.…` on `.socket.sock`; the answer is `ok`. Without `relative = true` the
+  numbers are the size and the place. A resize keeps the window's centre
+  (`CDefaultFloatingAlgorithm::resizeTarget`), so resize first, then move.
+- **Check a dispatcher's text live without touching a window:** give it an address that does
+  not exist (`window = "address:0xdead"`): a text that parses answers `ok` and does nothing, a
+  wrong one answers `error: …`. Never leave `window` out for such a check: without it the
+  dispatcher acts on the window with the focus (`xtract` in
+  `src/config/shared/actions/ConfigActions.cpp`).
+- **Reading state is as before:** `j/activewindow`, `j/clients` and `j/monitors` answer JSON.
+  A monitor's `width` and `height` are its mode: turn them by `transform` and divide by
+  `scale` for what the windows see.
