@@ -144,6 +144,35 @@ fn a_head_goes_off_and_on_again() {
     assert_eq!(backend.requery().unwrap(), before);
 }
 
+/// How every read goes on Hyprland, which tells a bound manager nothing about a turn or a
+/// move: a second connection gets the heads as they are, and the first one stays in use.
+#[test]
+fn a_new_connection_reads_what_the_first_one_applied() {
+    let Some(sway) = Sway::start(2) else { return };
+    let backend = connect(&sway);
+    let before = backend.query().unwrap();
+    assert_eq!(backend.read_afresh().unwrap(), before);
+
+    let current = head(&before, "HEADLESS-1").current_mode().unwrap().clone();
+    let p = plan(vec![
+        on("HEADLESS-1", current.clone(), (0, 0), Rotation::Left, 1.0),
+        on("HEADLESS-2", current, (720, 300), Rotation::Normal, 1.0),
+    ]);
+    let outcome = backend.apply(&p).unwrap();
+    assert!(outcome.success, "{outcome:?}\n{}", sway.log());
+    let afresh = backend.read_afresh().unwrap();
+    let one = head(&afresh, "HEADLESS-1").active.clone().unwrap();
+    assert_eq!(one.rotation, Rotation::Left);
+    let two = head(&afresh, "HEADLESS-2").active.clone().unwrap();
+    assert_eq!(two.pos, Point::new(720, 300));
+    assert_eq!(afresh, backend.requery().unwrap(), "sway tells both");
+
+    // The second connection is gone; the first still applies and reads.
+    assert!(backend.apply(&Plan::restore(&before)).unwrap().success);
+    assert_eq!(backend.read_afresh().unwrap(), before);
+    assert_eq!(backend.requery().unwrap(), before);
+}
+
 #[test]
 fn the_watch_sees_heads_come_and_go() {
     let Some(sway) = Sway::start(2) else { return };

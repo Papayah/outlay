@@ -102,6 +102,16 @@ wlroots has served v4 since 0.17.
   - Even after `succeeded` the state may differ (for example a rounded scale), so outlay keeps its
     own verification.
   - After `succeeded`, the new head state arrives as head events and then `done`.
+- **Hyprland sends a manager that is already bound no turn and no move.** A rule that differs
+  only in position or transform goes the soft way (`CMonitorRuleManager::ensureMonitorStatus` →
+  `CMonitor::applyMonitorRuleSoft`, 0.57.2), which does not emit `modeChanged`, the one signal
+  the heads are updated on. The display changes and `succeeded` comes, but the head keeps its
+  old `position` and `transform`. A manager bound afterwards gets the heads as they are.
+  - `WlrBackend` knows Hyprland by its `hyprland_*` globals and takes every snapshot through a
+    second connection, closed at once. The first one stays for the applies: the layout lasts
+    only while the client that set it is connected.
+  - Only on Hyprland: on wlroots (up to 0.20.2) a second client that still holds a head's
+    virtual mode can abort the compositor when that head is turned back on.
 - **Positions are in logical (scaled) coordinates** in sway, Hyprland and niri. A 2560x1440 output at
   scale 2 takes 1280x720 of the layout.
 - **No mirroring and no primary** in the protocol. Hyprland, Wayfire and COSMIC mirror only through
@@ -916,6 +926,7 @@ The unscheduled work (mirroring, VRR, custom modes, shikane, profiles on GNOME a
 | kanshi re-applies its profile during outlay's countdown | W8 (headless sway, with the user's OK to install it) | Document it; suggest pausing kanshi while editing |
 | Hyprland: `test` always succeeds, and changes are dropped after outlay exits | Documented in W9 | Recommend kanshi or `hyprland.lua` |
 | Hyprland keeps kanshi's settings over outlay's (first bound client wins) | clock-77bc (live on 0.57.2; the route against headless sway with a deaf backend) | The editor applies through kanshi's profile and reloads it, with the countdown and a config backup |
+| Hyprland turns or moves a display without telling a bound manager, so the check after an apply saw no change and undid it | Live on 0.57.2 (2026-12-08: the bar's log showed the display turn and turn back); the second connection against headless sway | On Hyprland every snapshot comes through a second, short-lived connection |
 
 ## After approval
 
