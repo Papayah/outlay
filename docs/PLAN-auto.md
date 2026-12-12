@@ -19,9 +19,9 @@ PR at the end.
 
 | Topic | Decision |
 |---|---|
-| Wayland | Fail-safe only. kanshi stays the profile switcher. |
+| Wayland | Fail-safe only. kanshi stays the profile switcher. (Changed later: `outlay watch` switches the profiles of `layouts_dir` on Wayland as on X11; they are `wlr-randr` scripts.) |
 | Monitor identity on X11 | Comment lines in the script: `# outlay: DP-1-3 = Dell U2720Q 7JNY5S2`. Scripts without them never fit (changed after testing: by connector names alone, old scripts made for other monitors fitted). |
-| Hand-made layout | Wins until the displays change. The service reacts to plug events only. |
+| Hand-made layout | Wins until the displays change. The service reacts to plug events only. (Changed later: on Hyprland it also applies again after a config reload or a hotplug, which drop the layout of a client that has disconnected.) |
 | No profile fits | Turn off unplugged outputs that are still on; change nothing else. |
 | Two profiles fit | First by name. The log names the others. |
 | Editor open | No coordination. The service applies anyway, with its own revert file. |
@@ -38,7 +38,7 @@ PR at the end.
    Wayland it avoids the wlroots abort that a long-lived second client can trigger
    (`MISTAKES.md`, "`outlay restore` loses the connection"), and it survives a compositor restart.
 4. **Debounce:** the service acts when two readings 2 s apart show the same connected set. A dock
-   brings monitors one by one, and on Wayland kanshi gets to act first.
+   brings monitors one by one.
 5. **`post_apply` hooks run** after the service's applies (the `Session` does it already).
 6. **The editor's `e` and `outlay apply NAME` keep their remap as it is.** Identity matching is for
    the service only.
@@ -97,7 +97,7 @@ live: never run `outlay watch` without `-n` or a fixture.
 1. **`src/watch.rs`**, `Command::Watch { once, print_unit }` in `src/cli.rs`, dispatch in
    `src/main.rs`. Commit `feat: outlay watch applies saved layouts on hotplug`.
    - **Decide** (pure, no display):
-     1. X11 only: the first profile in `ProfileStore::list()` order (`src/profiles.rs:162`,
+     1. The first profile in `ProfileStore::list()` order (`src/profiles.rs:162`,
         sorted by name) whose `fit` is `Some`. Log the other fitting names.
      2. Else the fallback layout: `Layout::from_snapshot(snap)` (`src/model/layout.rs:148`; it
         already turns stale outputs off).
@@ -129,7 +129,7 @@ live: never run `outlay watch` without `-n` or a fixture.
      (`outlay watch --print-unit > ~/.config/systemd/user/outlay.service`,
      `systemctl --user enable --now outlay`), the i3 alternative
      `exec --no-startup-id outlay watch`, how a profile fits, the identity lines, the fail-safe,
-     and that kanshi does the switching on Wayland.
+     and that Wayland uses the same profiles, its `wlr-randr` scripts.
    - ROADMAP.md: drop "Automatic layouts"; add "RandR events through `x11rb` for `outlay watch`"
      as the next step. CLAUDE.md "Layout": add `src/watch.rs`.
 3. **Finish.** Traps from both phases into `MISTAKES.md` (phase 1's are in its last commit
@@ -142,8 +142,8 @@ live: never run `outlay watch` without `-n` or a fixture.
 Tests:
 - `decide` as a table: a profile fits; two fit and the first by name wins; none fits and a stale
   output goes off (`tests/fixtures/xrandr/active-disconnected.txt`); the last external goes and
-  the panel comes on, with and without a fitting profile; Wayland never switches profiles
-  (`tests/fixtures/wayland/`).
+  the panel comes on, with and without a fitting profile; on Wayland a `wlr-randr` script fits
+  and an X11 script does not (`tests/fixtures/wayland/`).
 - The loop with `FixtureBackend::set_state` (`src/backend/fixture.rs:70`, used the same way in
   `tests/apply.rs:921`): no action on one changed reading, action on the second, no action when
   only positions change, a failed apply reverts and the loop goes on.
@@ -161,6 +161,6 @@ Tests:
 ## Not in this plan
 
 - RandR events (`x11rb`): ROADMAP, next step (done later, see Loop).
-- Profile switching on Wayland, a lock between the editor and the service, a remembered layout
+- A lock between the editor and the service, a remembered layout
   per monitor set, config keys for the interval, a unit written by `install.sh`.
 - A release: only on the user's go-ahead.

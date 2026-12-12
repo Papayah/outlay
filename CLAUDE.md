@@ -100,7 +100,8 @@ cargo test
   `kanshi.rs` (kanshi config reader and rewriter of an existing profile block that keeps every
   other byte, and `Block::holds`, kanshi's rule for the profile that fits; only for the apply
   through kanshi), `kanshictl.rs` (kanshi's varlink control socket: `Status` and `Reload`,
-  behind the `KanshiCtl` trait).
+  behind the `KanshiCtl` trait), and `events.rs` (Hyprland's event socket for `outlay watch`:
+  displays changed, config reloaded).
 - `src/model/`: snapshot types (with `Caps` and `Kind`, X11 or Wayland), geometry, the layout
   and its stick links, movement, validation, undo history, `profile.rs` (the neutral profile spec: targets by name, description glob or
   `*`, matched onto a snapshot, → layout with remap) and `orientation.rs` (rotation and
@@ -117,9 +118,11 @@ cargo test
 - `src/profile.rs`: `outlay apply` and `outlay save`; the apply reuses the editor's `Session`.
   `src/restore.rs`: the hidden `outlay restore` a Wayland `revert.sh` runs (with
   `--kanshi-undo FILE BACKUP` it first puts kanshi's config back and reloads it). `src/watch.rs`:
-  `outlay watch`, the service that applies the first fitting profile when displays change
-  (`decide` is pure; `Watch::step` is one round), with the panel fail-safe. On live X11 it
-  waits for RandR events (`src/xrandr/events.rs`, `x11rb` without libxcb).
+  `outlay watch`, the service that applies the first fitting profile of the `ProfileStore`
+  (`layouts_dir`, xrandr or wlr-randr scripts alike) when displays change (`decide` is pure;
+  `Watch::step` is one round), with the panel fail-safe. On live X11 it waits for RandR events
+  (`src/xrandr/events.rs`, `x11rb` without libxcb), on Hyprland for its events, and applies
+  again after a config reload or a hotplug (`Watch::forget`).
 - `src/tui/`: the editor. `app.rs` holds the state and `handle_key` (pure: it returns effects),
   `session.rs` carries the effects out (test → apply → verify → countdown → keep/revert, hooks,
   OSC 52, profiles, and the apply through kanshi's profile when the compositor keeps kanshi's

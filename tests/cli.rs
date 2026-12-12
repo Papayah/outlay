@@ -828,13 +828,12 @@ fn watch_once_n_prints_the_decision_and_the_command() {
 #[test]
 fn watch_once_n_turns_on_a_lone_panel_that_is_off() {
     let dir = layouts("watch-lone-panel", &[]);
-    let kanshi = dir.join("kanshi.conf");
     let capture = wayland_fixture("panel-off-alone");
     let args = [
         "--from-file",
         &capture,
-        "--kanshi-config",
-        kanshi.to_str().unwrap(),
+        "--layouts-dir",
+        dir.to_str().unwrap(),
         "-n",
         "watch",
         "--once",
@@ -843,12 +842,45 @@ fn watch_once_n_turns_on_a_lone_panel_that_is_off() {
     assert!(ok, "{stderr}");
     assert_eq!(
         stderr,
-        "kanshi switches profiles on Wayland. Only eDP-1 is connected: turning it on.\n"
+        "No profile fits. Only eDP-1 is connected: turning it on.\n"
     );
     assert_eq!(
         stdout,
         "wlr-randr --output eDP-1 --on --mode 1920x1080@165.010Hz --pos 0,0 --transform normal --scale 1\n"
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn watch_once_n_applies_the_wayland_profile_that_fits() {
+    let dir = layouts("watch-wayland-profile", &[]);
+    let d = dir.to_str().unwrap();
+    let (ok, _, stderr) = outlay(&["--demo=wayland", "--layouts-dir", d, "save", "desk"]);
+    assert!(ok, "{stderr}");
+    let args = [
+        "--demo=wayland",
+        "--layouts-dir",
+        d,
+        "-n",
+        "watch",
+        "--once",
+    ];
+    let (ok, stdout, stderr) = outlay(&args);
+    assert!(ok, "{stderr}");
+    assert_eq!(stderr, "desk fits.\nNothing to change.\n");
+    assert_eq!(stdout, "");
+
+    let script = dir.join("desk.sh");
+    let text = std::fs::read_to_string(&script).unwrap();
+    let moved = text.replace("--pos 2480,1440", "--pos 2580,1440");
+    assert_ne!(moved, text);
+    std::fs::write(&script, moved).unwrap();
+    let (ok, stdout, stderr) = outlay(&args);
+    assert!(ok, "{stderr}");
+    assert_eq!(stderr, "desk fits.\n");
+    assert!(stdout.starts_with("wlr-randr --output "), "{stdout}");
+    assert!(stdout.contains("--output eDP-1 "), "{stdout}");
+    assert!(stdout.contains("--pos 2580,1440"), "{stdout}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

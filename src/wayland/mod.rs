@@ -4,6 +4,7 @@
 pub mod capture;
 pub mod client;
 pub mod command;
+pub mod events;
 pub mod kanshi;
 pub mod kanshictl;
 pub mod script;

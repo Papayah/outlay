@@ -13,6 +13,7 @@ use crate::backend::{Backend, Plan, command_text};
 use crate::cli::Cli;
 use crate::config::Config;
 use crate::model::layout::Layout;
+use crate::model::profile::Remap;
 use crate::model::validate::{Severity, validate};
 use crate::model::{Kind, Snapshot};
 use crate::profile::{carry_out, say};
@@ -21,9 +22,10 @@ use crate::tui::app::{App, Options};
 use crate::tui::confine;
 use crate::tui::session::{Settings, default_revert_file};
 use crate::wayland::built_in;
+use crate::wayland::events::{self as hyprland, Events as HyprlandEvents, Wake};
 use crate::xrandr::events::Events;
 
-/// How long to wait between two readings without RandR events (Wayland, fixtures).
+/// How long to wait between two readings without events (fixtures, compositors but Hyprland).
 pub const INTERVAL: Duration = Duration::from_secs(2);
 /// With events: how long a new set must stay before the service acts (a dock brings monitors
 /// one by one).
@@ -41,8 +43,6 @@ pub struct Decision {
     pub layout: Layout,
     /// What the layout changed to fit, and the fail-safe.
     pub notes: Vec<String>,
-    /// Wayland: kanshi, not outlay, switches profiles.
-    pub kanshi: bool,
 }
 
 impl Decision {
@@ -50,7 +50,6 @@ impl Decision {
     pub fn summary(&self) -> String {
         let mut text = match &self.profile {
             Some(name) => format!("{name} fits."),
-            None if self.kanshi => "kanshi switches profiles on Wayland.".to_owned(),
             None => "No profile fits.".to_owned(),
         };
         if !self.others.is_empty() {
@@ -64,18 +63,15 @@ impl Decision {
     }
 }
 
-/// The layout for `snap`: on X11 the first of `profiles` that fits, else the live layout with
-/// unplugged outputs off. A built-in panel that is the only connected display is always on.
-pub fn decide(snap: &Snapshot, profiles: &[Stored]) -> Decision {
-    // On Wayland kanshi switches profiles; outlay only keeps the panel on.
-    let mut fitting = profiles
-        .iter()
-        .filter(|_| snap.caps.kind == Kind::X11)
-        .filter_map(|s| s.profile.fit(snap).map(|remap| (s, remap)));
+/// The layout for `snap`: the first of `fitting` (the profiles that fit it, with their remaps),
+/// else the live layout with unplugged outputs off. A built-in panel that is the only connected
+/// display is always on.
+pub fn decide(snap: &Snapshot, fitting: &[(Stored, Remap)]) -> Decision {
+    let mut fitting = fitting.iter();
     let first = fitting.next();
     let others = fitting.map(|(s, _)| s.name.clone()).collect();
     let (profile, (mut layout, mut notes)) = match first {
-        Some((s, remap)) => (Some(s.name.clone()), s.profile.layout(snap, &remap)),
+        Some((s, remap)) => (Some(s.name.clone()), s.profile.layout(snap, remap)),
         None => (None, Layout::from_snapshot(snap)),
     };
     let panel = snap
@@ -116,7 +112,6 @@ pub fn decide(snap: &Snapshot, profiles: &[Stored]) -> Decision {
         others,
         layout,
         notes,
-        kanshi: snap.caps.kind == Kind::Wayland,
     }
 }
 
@@ -151,7 +146,7 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// `settings.layouts_dir` holds the profiles on X11. With `dry_run` an action prints the
+    /// `settings.layouts_dir` holds the profiles. With `dry_run` an action prints the
     /// command and applies nothing.
     pub fn new(
         options: Options,
@@ -167,6 +162,13 @@ impl Watch {
             seen: None,
             acted: None,
         }
+    }
+
+    /// Forgets the displays it saw and acted on, so the next two readings, one settle apart,
+    /// act again.
+    pub fn forget(&mut self) {
+        self.seen = None;
+        self.acted = None;
     }
 
     /// One round: reads the displays, and acts once two readings in a row show a set of
@@ -190,15 +192,15 @@ impl Watch {
 
     /// Decides for `snap` and applies the result, kept at once.
     pub fn act(&self, backend: &dyn Backend, snap: Snapshot) -> Result<()> {
-        let profiles = match (snap.caps.kind, &self.settings.layouts_dir) {
-            (Kind::X11, Some(dir)) => ProfileStore {
+        let fitting = match &self.settings.layouts_dir {
+            Some(dir) => ProfileStore {
                 dir: dir.clone(),
-                kind: Kind::X11,
+                kind: snap.caps.kind,
             }
-            .list()?,
-            _ => Vec::new(),
+            .fitting(&snap)?,
+            None => Vec::new(),
         };
-        let decision = decide(&snap, &profiles);
+        let decision = decide(&snap, &fitting);
         say(decision.summary());
         if decision.layout.diff(&snap).is_empty() {
             say("Nothing to change.");
@@ -240,28 +242,12 @@ pub fn watch(cli: &Cli, config: &Config, once: bool) -> Result<()> {
         let backend = cli.backend()?;
         return watch.act(backend.as_ref(), backend.query()?);
     }
-    // RandR events on live X11 only; elsewhere the loop reads every INTERVAL.
-    let x11 = cli.demo.is_none()
-        && cli.from_file.is_none()
-        && choose(&|name| std::env::var(name).ok()) == Ok(Choice::X11);
-    let mut events: Option<Events> = None;
+    let mut source: Option<Source> = None;
     let mut said_polls = false;
     let mut last_error = String::new();
     while !signal.load(Ordering::SeqCst) {
         // Listening before the reading: a change after it wakes the wait below.
-        if x11 && events.is_none() {
-            match Events::listen(None) {
-                Ok(e) => {
-                    events = Some(e);
-                    said_polls = false;
-                }
-                Err(err) if !said_polls => {
-                    say(format!("{err:#}; reading the displays every 2 s."));
-                    said_polls = true;
-                }
-                Err(_) => {}
-            }
-        }
+        Source::ensure(&mut source, cli, &mut said_polls);
         // A fresh backend each round: it survives a compositor restart, and on Wayland a
         // long-lived second client can make wlroots abort (MISTAKES.md).
         let timeout = match cli.backend().and_then(|b| watch.step(b.as_ref())) {
@@ -270,26 +256,81 @@ pub fn watch(cli: &Cli, config: &Config, once: bool) -> Result<()> {
                 if waiting { SETTLE } else { HEARTBEAT }
             }
             Err(err) => {
-                let text = format!("{err:#}");
-                if text != last_error {
-                    say(&text);
-                }
-                last_error = text;
+                report(&mut last_error, &err);
                 INTERVAL
             }
         };
-        match &events {
-            Some(e) => {
-                if let Err(err) = e.wait(timeout) {
-                    // The X server went away; the next round connects again.
-                    say(format!("{err:#}"));
-                    events = None;
-                }
+        let waited = source.as_mut().map(|s| {
+            s.wait(timeout)
+                .map(|wake| (matches!(s, Source::Hyprland(_)), wake))
+        });
+        match waited {
+            // Hyprland drops the layout of a client that has gone at a hotplug and at a reload.
+            Some(Ok((true, Wake::Displays | Wake::Reloaded))) => watch.forget(),
+            Some(Ok(_)) => {}
+            Some(Err(err)) => {
+                report(&mut last_error, &err);
+                source = None;
+                std::thread::sleep(INTERVAL);
             }
             None => std::thread::sleep(INTERVAL),
         }
     }
     Ok(())
+}
+
+/// Says an error unless it is the one said last.
+fn report(last_error: &mut String, err: &anyhow::Error) {
+    let text = format!("{err:#}");
+    if text != *last_error {
+        say(&text);
+    }
+    *last_error = text;
+}
+
+/// The live display server's events: RandR on X11, Hyprland's event socket.
+enum Source {
+    X11(Box<Events>),
+    Hyprland(HyprlandEvents),
+}
+
+impl Source {
+    /// Connects `source` to the events of the live display server when it holds none. Fixtures
+    /// and compositors without events stay without, and the loop reads every INTERVAL.
+    fn ensure(source: &mut Option<Self>, cli: &Cli, said_polls: &mut bool) {
+        if source.is_some() || cli.demo.is_some() || cli.from_file.is_some() {
+            return;
+        }
+        let env = |name: &str| std::env::var(name).ok();
+        let connected = match choose(&env) {
+            Ok(Choice::X11) => Some(Events::listen(None).map(Box::new).map(Self::X11)),
+            Ok(Choice::Wayland { .. }) => {
+                hyprland::socket(&env).map(|path| HyprlandEvents::listen(&path).map(Self::Hyprland))
+            }
+            Err(_) => None,
+        };
+        match connected {
+            Some(Ok(connected)) => {
+                *source = Some(connected);
+                *said_polls = false;
+            }
+            Some(Err(err)) if !*said_polls => {
+                say(format!("{err:#}; reading the displays every 2 s."));
+                *said_polls = true;
+            }
+            Some(Err(_)) | None => {}
+        }
+    }
+
+    /// Waits up to `timeout` for the displays to change.
+    fn wait(&mut self, timeout: Duration) -> Result<Wake> {
+        match self {
+            Self::X11(events) => events
+                .wait(timeout)
+                .map(|came| if came { Wake::Displays } else { Wake::Timeout }),
+            Self::Hyprland(events) => events.wait(timeout),
+        }
+    }
 }
 
 /// The systemd user unit that runs this binary as the service.

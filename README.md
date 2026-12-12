@@ -217,9 +217,10 @@ Other Nix installs (home-manager, `nix profile`) should link the package's
 prints the path of the unwrapped one.
 
 On X11 it reads which monitors are connected whenever the X server reports a change (a RandR
-event), and every 30 s in case one was missed; on Wayland it reads every 2 s. When two readings
-in a row show a new set (on X11 half a second apart), it picks the layout and applies it at
-once, with no countdown (a failed apply still reverts):
+event), and every 30 s in case one was missed; on Hyprland it does the same with Hyprland's
+events; on other Wayland compositors it reads every 2 s. When two readings in a row show a new
+set (with events half a second apart), it picks the layout and applies it at once, with no
+countdown (a failed apply still reverts):
 
 - **A profile that fits.** A script saved by outlay records the monitor on each output, one line
   per connected output: `# outlay: DP-1-3 = Dell DELL U2719D 7K5VQ93` (make, model, serial). It
@@ -240,7 +241,10 @@ applies the fitting profile again. Before each apply it writes
 `$XDG_STATE_HOME/outlay/watch-revert.sh`, beside the editor's `revert.sh`, and the `post_apply`
 hooks run after it.
 
-On Wayland, kanshi switches the profiles, and `outlay watch` keeps only the fail-safe.
+On Wayland it uses the same profiles in `layouts_dir`, the scripts that call `wlr-randr`; the first
+by name wins. On Hyprland it also applies again after Hyprland reloads its config and when a
+monitor comes or goes, which drop a layout set by a client that has disconnected.
+
 `outlay watch --once` decides for the displays as they are, applies, and exits; with `-n` it only
 prints the decision and the command.
 

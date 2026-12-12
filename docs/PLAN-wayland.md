@@ -40,7 +40,7 @@ None of them has a to-scale canvas, persistent stick links or an auto-revert cou
 | Topic | Decision |
 |---|---|
 | Scope | **The wlroots protocol family first.** A native backend for `zwlr_output_manager_v1` covers sway, Hyprland, niri, river, labwc, Wayfire, COSMIC and others. GNOME (Mutter D-Bus) and KDE (KWin protocols) come later, as optional sessions G and H behind the same trait. Until then, outlay refuses to run on GNOME and KDE with a clear message. |
-| Profiles on Wayland | **`wlr-randr` scripts in `layouts_dir`.** `w`/`e`, `outlay apply` and `outlay save` read and write `<layouts_dir>/<name>.sh`, as on X11, with one `wlr-randr` call instead of an `xrandr` one. kanshi is not a profile store: outlay writes into its config only for the apply through kanshi. |
+| Profiles on Wayland | **`wlr-randr` scripts in `layouts_dir`.** `w`/`e`, `outlay apply`, `outlay save` and `outlay watch` read and write `<layouts_dir>/<name>.sh`, as on X11, with one `wlr-randr` call instead of an `xrandr` one. kanshi is not a profile store: outlay writes into its config only for the apply through kanshi. |
 | Scale editing | **Both backends.** A scale picker plus `:scale <f>`. On X11 it is `--scale`; on Wayland it is the compositor's own scale. Neighbours re-flow. |
 | Live test target | **Headless sway only.** The developer stays on X11, so there is no everyday compositor to smoke-test against. |
 | Talking to the compositor | **The protocol directly,** through the pure-Rust `wayland-client`. There is no run-time `wlr-randr`. Wayland sessions need no other program, and releases stay fully static. |

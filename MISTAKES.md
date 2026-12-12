@@ -918,8 +918,9 @@ Each entry: symptom → cause → the fix that worked. Append new ones; keep ent
 - **Fix:** since plan clock-77bc the editor notices it (the apply went through, nothing changed,
   `kanshictl status` names a profile that holds the displays) and offers to apply through kanshi:
   it saves the layout into that profile, runs `kanshictl reload`, and puts the config back if the
-  countdown runs out. `outlay apply <profile>` and `outlay watch` only name kanshi; for them stop
-  kanshi, or put the layout into kanshi's profile and run `kanshictl reload`. To test what another
+  countdown runs out. `outlay apply <profile>` only names kanshi and `outlay watch` does not
+  notice it; for them stop kanshi, or put the layout into kanshi's profile and run
+  `kanshictl reload`. To test what another
   client sends, stop kanshi first. A sparse clone reads the source quickly:
   `git clone --depth 1 --filter=blob:none --sparse -b v0.57.2 https://github.com/hyprwm/Hyprland.git`
   then `git sparse-checkout set src/protocols src/config`.
