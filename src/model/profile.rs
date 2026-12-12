@@ -1,5 +1,5 @@
 //! A saved layout, whatever file it came from: what a profile says about each output, matched
-//! onto the outputs that are connected now. Screenlayout scripts (`crate::xrandr::script`) and
+//! onto the outputs that are connected now. Profile scripts (`crate::script`) and
 //! kanshi configs both read into this form. Parsing is lenient: what a reader does not understand
 //! becomes a warning. Links are not stored; loading infers them from the positions.
 
@@ -49,10 +49,11 @@ pub enum ModeRequest {
     Name(String),
     /// An X11 mode by its XID: `--mode 0x1c3`.
     Xid(u32),
-    /// A mode by size, as kanshi's `mode WxH[@R]` asks for it: the rate nearest the entry's, or
-    /// the highest one.
+    /// A mode by size, as wlr-randr's `--mode WxH[@R]` and kanshi's `mode WxH[@R]` ask for it: the
+    /// rate nearest the entry's, or the highest one.
     Size { width: i32, height: i32 },
-    /// A mode by size and rate whether the output lists it or not: kanshi's `mode --custom`.
+    /// A mode by size and rate whether the output lists it or not: wlr-randr's `--custom-mode` and
+    /// kanshi's `mode --custom`.
     Custom { width: i32, height: i32 },
 }
 
@@ -116,6 +117,8 @@ pub struct Profile {
     /// The monitor each connector held when the profile was saved: connector name →
     /// [`description`]. Screenlayout scripts keep them in `# outlay: NAME = TEXT` lines.
     pub identities: Vec<(String, String)>,
+    /// The program the script calls; `None` for neither, and for a kanshi profile.
+    pub kind: Option<Kind>,
     pub warnings: Vec<String>,
 }
 
@@ -235,6 +238,18 @@ pub fn connector(name: &str) -> &str {
 }
 
 impl Profile {
+    /// The entry about the output named `name`, added when the profile has none yet.
+    pub(crate) fn entry(&mut self, name: &str) -> &mut Entry {
+        let named = |e: &Entry| matches!(&e.target, Target::Name(n) if n == name);
+        match self.entries.iter().position(named) {
+            Some(k) => &mut self.entries[k],
+            None => {
+                self.entries.push(Entry::named(name));
+                self.entries.last_mut().expect("just pushed")
+            }
+        }
+    }
+
     /// The output each entry stands for on `snap`, before any remap, matched as kanshi matches:
     /// entries in order, each taking the first connected output that fits and that no earlier
     /// entry took, with the entries whose criteria hold a `*` last. A name fits that output, and

@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::backend::{Backend, Plan, command_text};
@@ -17,7 +17,7 @@ use crate::files::line_diff;
 use crate::model::Kind;
 use crate::model::layout::Layout;
 use crate::model::validate::{Severity, validate};
-use crate::profiles::{ProfileStore, Save};
+use crate::profiles::{self, ProfileStore, Save};
 use crate::tui::app::{App, ApplyRequest, Effect, ProfileItem, RevertReason, UiMode};
 use crate::tui::confine;
 use crate::tui::session::{Input, Session, Settings, tilde};
@@ -36,17 +36,17 @@ impl Input for Lines {
 }
 
 /// Where profiles live for this kind of display server.
-fn store(cli: &Cli, config: &Config, kind: Kind) -> Result<ProfileStore> {
-    let dir = cli.layouts_dir(config);
-    let kanshi = cli.kanshi_config(config);
-    ProfileStore::for_kind(kind, Some(&dir), kanshi.as_deref())
-        .map_err(|why| anyhow!("{}", why.trim_end_matches('.')))
+fn store(cli: &Cli, config: &Config, kind: Kind) -> ProfileStore {
+    ProfileStore {
+        dir: cli.layouts_dir(config),
+        kind,
+    }
 }
 
 /// `outlay apply PROFILE`
 pub fn apply(cli: &Cli, config: &Config, backend: &dyn Backend, name: &str) -> Result<()> {
     let snap = backend.query()?;
-    let stored = store(cli, config, snap.caps.kind)?.read(name)?;
+    let stored = store(cli, config, snap.caps.kind).read(name)?;
     let item = ProfileItem::new(&snap, stored);
     let remap = item.profile.default_remap(&snap);
     for (from, to) in &remap {
@@ -205,7 +205,7 @@ pub fn save(
     force: bool,
 ) -> Result<()> {
     let snap = backend.query()?;
-    let store = store(cli, config, snap.caps.kind)?;
+    let store = store(cli, config, snap.caps.kind);
     let layout = Layout::inferred(&snap);
     let Save {
         path, old, text, ..
@@ -238,12 +238,7 @@ pub fn save(
             }
         }
     }
-    store
-        .write(&path, &text)
-        .with_context(|| format!("could not write {}", path.display()))?;
-    match store.after_save() {
-        Some(then) => say(format!("Saved {}. {then}", tilde(&path))),
-        None => say(format!("Saved {}.", tilde(&path))),
-    }
+    profiles::write(&path, &text).with_context(|| format!("could not write {}", path.display()))?;
+    say(format!("Saved {}.", tilde(&path)));
     Ok(())
 }

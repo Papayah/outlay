@@ -5,6 +5,7 @@ use super::capture::mode_millihertz;
 use super::transform_name;
 use crate::backend::{Plan, Planned, shell_words};
 use crate::model::Mode;
+use crate::model::layout::Layout;
 
 /// `1920x1080@60.000Hz`, or `1280x720` for a mode without a rate (headless outputs).
 fn mode_arg(mode: &Mode) -> String {
@@ -21,24 +22,26 @@ fn mode_arg(mode: &Mode) -> String {
 }
 
 /// The `--output` group for one planned head. Everything is spelled out: the compositor keeps
-/// what a call leaves out, but a plan says what it wants.
+/// what a call leaves out, but a plan says what it wants. A mode outlay only assumed is the
+/// exception: the compositor named none, so none is sent.
 fn output_args(planned: &Planned, args: &mut Vec<String>) {
     args.extend(["--output".to_owned(), planned.name.clone()]);
     let Some(on) = &planned.on else {
         args.push("--off".to_owned());
         return;
     };
-    let flag = if on.mode.custom {
-        "--custom-mode"
-    } else {
-        "--mode"
-    };
+    args.push("--on".to_owned());
+    if !on.mode.assumed {
+        let flag = if on.mode.custom {
+            "--custom-mode"
+        } else {
+            "--mode"
+        };
+        args.extend([flag.to_owned(), mode_arg(&on.mode)]);
+    }
     let scale = on.scaling.factor().unwrap_or(1.0);
     args.extend(
         [
-            "--on",
-            flag,
-            &mode_arg(&on.mode),
             "--pos",
             &format!("{},{}", on.pos.x, on.pos.y),
             "--transform",
@@ -62,6 +65,21 @@ pub fn args(plan: &Plan) -> Vec<String> {
 /// `wlr-randr` followed by the arguments, quoted for a POSIX shell.
 pub fn command_line(plan: &Plan) -> String {
     format!("wlr-randr {}", shell_words(&args(plan)))
+}
+
+/// The `wlr-randr` call of a profile script for `layout`, without a final newline: one
+/// `--output` group per line, continued with a backslash and a ten-space indent.
+pub fn script_command(layout: &Layout) -> String {
+    let groups: Vec<String> = Plan::whole(layout)
+        .outputs
+        .iter()
+        .map(|planned| {
+            let mut args = Vec::new();
+            output_args(planned, &mut args);
+            shell_words(&args)
+        })
+        .collect();
+    format!("wlr-randr {}", groups.join(" \\\n          "))
 }
 
 #[cfg(test)]

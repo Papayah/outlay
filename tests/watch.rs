@@ -9,10 +9,10 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Result;
 use common::{ix, unplugged};
 use outlay::backend::{ApplyOutcome, Backend, FixtureBackend, Plan};
-use outlay::model::Snapshot;
 use outlay::model::geometry::Rect;
 use outlay::model::layout::Layout;
 use outlay::model::validate::{Severity, validate};
+use outlay::model::{Kind, Snapshot};
 use outlay::profiles::{ProfileStore, Stored};
 use outlay::tui::app::Options;
 use outlay::tui::session::Settings;
@@ -35,13 +35,20 @@ fn scratch(tag: &str) -> PathBuf {
 
 /// Saves `layout` on `snap` as profile `name` in `dir`, as `w` does.
 fn save(dir: &Path, name: &str, layout: &Layout, snap: &Snapshot) {
-    let store = ProfileStore::Screenlayout(dir.to_owned());
+    let store = x11_store(dir);
     let save = store.save(name, layout, snap).unwrap();
-    store.write(&save.path, &save.text).unwrap();
+    outlay::profiles::write(&save.path, &save.text).unwrap();
+}
+
+fn x11_store(dir: &Path) -> ProfileStore {
+    ProfileStore {
+        dir: dir.to_owned(),
+        kind: Kind::X11,
+    }
 }
 
 fn profiles(dir: &Path) -> Vec<Stored> {
-    ProfileStore::Screenlayout(dir.to_owned()).list().unwrap()
+    x11_store(dir).list().unwrap()
 }
 
 /// The demo with every external monitor unplugged after the panel was turned off: the outputs

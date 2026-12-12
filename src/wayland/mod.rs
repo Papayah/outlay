@@ -6,6 +6,7 @@ pub mod client;
 pub mod command;
 pub mod kanshi;
 pub mod kanshictl;
+pub mod script;
 
 pub use client::WlrBackend;
 
@@ -13,6 +14,7 @@ use std::cmp::Ordering;
 use std::path::Path;
 
 use crate::model::Snapshot;
+use crate::model::geometry::Point;
 pub use crate::model::orientation::{
     TRANSFORMS, parse_transform, transform_from_value, transform_name, transform_value,
 };
@@ -37,6 +39,38 @@ pub fn revert_script(program: &Path, before: &Snapshot, kanshi: Option<(&Path, &
         quoted(program),
         capture::write(before),
     )
+}
+
+/// `X,Y`, as `wlr-randr --pos` and kanshi's `position` read it.
+pub fn parse_position(text: &str) -> Option<Point> {
+    let (x, y) = text.split_once(',')?;
+    Some(Point::new(x.parse().ok()?, y.parse().ok()?))
+}
+
+/// A scale factor, as `wlr-randr --scale` and kanshi's `scale` read it: a finite number above 0.
+pub fn parse_scale(text: &str) -> Option<f64> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+}
+
+/// `WxH[@R[Hz]]`, as `wlr-randr --mode` and `--custom-mode` and kanshi's `mode` read it. A rate
+/// of 0 is no rate.
+pub fn parse_mode(text: &str) -> Option<(i32, i32, Option<f64>)> {
+    let (width, rest) = text.split_once('x')?;
+    let (height, rate) = match rest.split_once('@') {
+        Some((h, r)) => (h, Some(r)),
+        None => (rest, None),
+    };
+    let (width, height) = (width.parse().ok()?, height.parse().ok()?);
+    let rate = match rate {
+        Some(r) => {
+            let hz: f64 = r.strip_suffix("Hz").unwrap_or(r).parse().ok()?;
+            (hz.is_finite() && hz >= 0.0).then_some(hz)?
+        }
+        None => 0.0,
+    };
+    Some((width, height, (rate > 0.0).then_some(rate)))
 }
 
 /// Whether a head is a built-in panel: `eDP`, `LVDS` or `DSI`.

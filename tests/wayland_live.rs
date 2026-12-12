@@ -9,8 +9,10 @@ mod common;
 
 use common::sway::Sway;
 use outlay::backend::{Backend, On, Plan, PlanForm, Planned, PrimaryRule, ScalingChange};
-use outlay::model::geometry::{Point, Size};
-use outlay::model::{Mode, PhysicalSize, Reflection, Rotation, Scaling, Snapshot};
+use outlay::model::geometry::{Dir, Point, Size};
+use outlay::model::layout::Layout;
+use outlay::model::{Kind, Mode, PhysicalSize, Reflection, Rotation, Scaling, Snapshot};
+use outlay::profiles::ProfileStore;
 use outlay::wayland::WlrBackend;
 use outlay::wayland::capture::mode;
 use outlay::wm::{Focus, Wm};
@@ -578,19 +580,14 @@ fn kanshi_lets_an_apply_stand_until_a_hotplug_or_a_reload() {
     )]);
     assert!(backend.apply(&turned).unwrap().success);
     let live = backend.query().unwrap();
-    let out = sway
-        .command(env!("CARGO_BIN_EXE_outlay"))
-        .env("XDG_CONFIG_HOME", "/nonexistent/outlay-test-config")
-        .arg("--kanshi-config")
-        .arg(&config)
-        .args(["save", "desk", "--force"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    let parsed = outlay::wayland::kanshi::read(&config).unwrap();
+    let rewritten = outlay::wayland::kanshi::rewrite(
+        &parsed,
+        parsed.find("desk").unwrap(),
+        &Layout::inferred(&live),
+        &live,
     );
+    std::fs::write(&config, rewritten).unwrap();
     let saved = std::fs::read_to_string(&config).unwrap();
     assert!(
         saved.contains("\toutput HEADLESS-1 enable mode --custom 1280x720 position 0,720 scale 1.5 transform 90\n"),
@@ -886,4 +883,77 @@ fn the_focus_moves_through_sways_ipc() {
 
     let err = wm.focus(&Focus::Container(999_999)).unwrap_err();
     assert_eq!(err.to_string(), "No matching node.");
+}
+
+fn on_the_path(program: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(program))
+        .find(|path| path.is_file())
+}
+
+#[test]
+fn a_saved_wayland_script_runs_under_wlr_randr_and_sets_the_layout() {
+    let Some(sway) = Sway::start(2) else { return };
+    if on_the_path("wlr-randr").is_none() {
+        println!("skipped: wlr-randr is not on PATH");
+        return;
+    }
+    let backend = connect(&sway);
+    let snap = backend.query().unwrap();
+    let mut layout = Layout::inferred(&snap);
+    let two = layout.names.iter().position(|n| n == "HEADLESS-2").unwrap();
+    layout.set_scale(two, 1.25).unwrap();
+    layout.nudge(two, Dir::Down, 100).unwrap();
+    assert!(!layout.diff(&snap).is_empty(), "the edit changes something");
+
+    let dir = std::env::temp_dir().join(format!("outlay-live-script-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ProfileStore {
+        dir: dir.clone(),
+        kind: Kind::Wayland,
+    };
+    let saved = store.save("desk", &layout, &snap).unwrap();
+    outlay::profiles::write(&saved.path, &saved.text).unwrap();
+    assert!(
+        saved.text.contains(" \\\n          --output "),
+        "{}",
+        saved.text
+    );
+
+    let out = sway.command("sh").arg(&saved.path).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}\n{}",
+        saved.text,
+        String::from_utf8_lossy(&out.stderr),
+        sway.log()
+    );
+
+    let live = backend.requery().unwrap();
+    assert!(
+        layout.mismatches(&live).is_empty(),
+        "{:?}\n{}",
+        layout.mismatches(&live),
+        saved.text
+    );
+    assert!(layout.diff(&live).is_empty(), "{:?}", layout.diff(&live));
+    let one = layout.names.iter().position(|n| n == "HEADLESS-1").unwrap();
+    let rect = |i: usize| layout.rect(i);
+    let sway_rect = |name: &str| {
+        let (x, y, w, h) = sway.rect(name);
+        (x as i32, y as i32, w as i32, h as i32)
+    };
+    let expect = |i: usize| {
+        let r = rect(i);
+        (r.x, r.y, r.w, r.h)
+    };
+    assert_eq!(sway_rect("HEADLESS-1"), expect(one));
+    assert_eq!(sway_rect("HEADLESS-2"), expect(two));
+
+    let profile =
+        outlay::model::profile::Profile::parse(&std::fs::read_to_string(&saved.path).unwrap());
+    assert_eq!(profile.kind, Some(Kind::Wayland));
+    assert!(profile.warnings.is_empty(), "{:?}", profile.warnings);
+    std::fs::remove_dir_all(dir).unwrap();
 }

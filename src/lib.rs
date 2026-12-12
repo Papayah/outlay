@@ -8,6 +8,7 @@ pub mod model;
 pub mod profile;
 pub mod profiles;
 pub mod restore;
+pub mod script;
 pub mod show;
 pub mod tui;
 pub mod watch;

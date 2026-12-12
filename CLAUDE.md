@@ -90,22 +90,27 @@ cargo test
   `fixture.rs` `FixtureBackend` (simulates a plan on a capture, both kinds) and `DryRun`;
   `detect.rs` picks the live backend from the environment (Wayland, X11, or why neither).
 - `src/xrandr/`: `XrandrCli`, the `xrandr --verbose` parser, command generation (`Plan` → argv /
-  text), `script.rs`: screenlayout scripts (lenient parser into the neutral profile spec,
-  save that keeps other lines), and `events.rs`: RandR events for `outlay watch`.
+  text), `script.rs`: the xrandr calls of a script read into the neutral profile spec, and
+  `events.rs`: RandR events for `outlay watch`.
 - `src/wayland/`: `capture.rs` (the `wlr-randr --json` capture ↔ `Snapshot`, `dump`, the
   Wayland `revert.sh`), `client.rs` (`WlrBackend`, the `zwlr_output_manager_v1` client,
   `hang_up` for the panic hook, and the second connection every read takes on Hyprland),
-  `command.rs` (`Plan` → the equivalent `wlr-randr` command),
-  `kanshi.rs` (kanshi config reader and block writer that keeps every other byte, and
-  `Block::holds`, kanshi's rule for the profile that fits), `kanshictl.rs` (kanshi's varlink
-  control socket: `Status` and `Reload`, behind the `KanshiCtl` trait).
+  `command.rs` (`Plan` → the equivalent `wlr-randr` command, and a layout → the profile script's
+  call), `script.rs` (the wlr-randr calls of a script read into the neutral profile spec),
+  `kanshi.rs` (kanshi config reader and rewriter of an existing profile block that keeps every
+  other byte, and `Block::holds`, kanshi's rule for the profile that fits; only for the apply
+  through kanshi), `kanshictl.rs` (kanshi's varlink control socket: `Status` and `Reload`,
+  behind the `KanshiCtl` trait).
 - `src/model/`: snapshot types (with `Caps` and `Kind`, X11 or Wayland), geometry, the layout
   and its stick links, movement, validation, undo history, `profile.rs` (the neutral profile spec: targets by name, description glob or
   `*`, matched onto a snapshot, → layout with remap) and `orientation.rs` (rotation and
   reflection ↔ Wayland transform names). Everything here is pure and tested without a terminal
   or a display server.
-- `src/profiles.rs`: `ProfileStore`, screenlayout scripts on X11 or the kanshi config on
-  Wayland, picked from the snapshot's kind. `src/files.rs`: atomic writes and line diffs.
+- `src/script.rs`: profile scripts (lenient parser into the neutral profile spec, which sets
+  `Profile.kind` from the program called; save that keeps other lines). `src/profiles.rs`:
+  `ProfileStore`, a directory (`layouts_dir`) of such scripts, calling xrandr on X11 and
+  wlr-randr on Wayland, picked from the snapshot's kind; it lists only its own kind's scripts.
+  `src/files.rs`: atomic writes and line diffs.
   `src/wm.rs`: the window manager around the editor, after each change to the screens: the
   keyboard focus put back over the i3/sway IPC socket, and the editor's floating window
   refitted to its screen over Hyprland's control socket.
@@ -131,11 +136,12 @@ cargo test
   `tests/apply.rs` the apply flow with a fake backend, clock and signal flag (and the focus,
   with the fake i3 IPC socket in `tests/common/wm.rs`, and the refit with its fake Hyprland
   socket; kanshi with `FakeKanshi`),
-  `tests/profiles.rs` the user's scripts (copied into `tests/fixtures/screenlayout/`) on the
-  fixtures, the remap, the round trip, and `w`/`e` through the session with temporary dirs,
+  `tests/profiles.rs` the user's scripts (copied into `tests/fixtures/screenlayout/`) and the
+  Wayland wlr-randr scripts on the fixtures, the remap, the round trip, and `w`/`e` through the
+  session with temporary dirs,
   `tests/install.rs` `install.sh` piped into `sh -s --` against a `file://` fake release, with a
   cleared environment and a sandboxed home, `tests/kanshi.rs` the kanshi configs in
-  `tests/fixtures/kanshi/` (parse, criteria, remap, byte-keeping saves, the session),
+  `tests/fixtures/kanshi/` (parse, criteria, remap, byte-keeping saves),
   `tests/wayland_fixtures.rs` the captures in `tests/fixtures/wayland/`, `tests/watch.rs` the
   service's decisions and its loop on `FixtureBackend::set_state`,
   `tests/wayland_live.rs` the backend against headless sway (`tests/common/sway.rs`), and

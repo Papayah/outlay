@@ -191,7 +191,11 @@ impl Watch {
     /// Decides for `snap` and applies the result, kept at once.
     pub fn act(&self, backend: &dyn Backend, snap: Snapshot) -> Result<()> {
         let profiles = match (snap.caps.kind, &self.settings.layouts_dir) {
-            (Kind::X11, Some(dir)) => ProfileStore::Screenlayout(dir.clone()).list()?,
+            (Kind::X11, Some(dir)) => ProfileStore {
+                dir: dir.clone(),
+                kind: Kind::X11,
+            }
+            .list()?,
             _ => Vec::new(),
         };
         let decision = decide(&snap, &profiles);

@@ -25,7 +25,7 @@ displays." today.
     Without one of them, the mirror side stays off.
   - The mirror is a client window, not output state, so the protocol cannot report it. outlay
     must own the process: start and stop it on apply, keep and revert, put it in `revert.sh`, and
-    in kanshi profiles as an `exec` line.
+    in the profile scripts.
   - Open: where T goes in the layout (T keeps its own mode, and wl-mirror scales F to fit), and
     how a mirror that outlay did not start shows after a requery.
 

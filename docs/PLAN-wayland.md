@@ -40,7 +40,7 @@ None of them has a to-scale canvas, persistent stick links or an auto-revert cou
 | Topic | Decision |
 |---|---|
 | Scope | **The wlroots protocol family first.** A native backend for `zwlr_output_manager_v1` covers sway, Hyprland, niri, river, labwc, Wayfire, COSMIC and others. GNOME (Mutter D-Bus) and KDE (KWin protocols) come later, as optional sessions G and H behind the same trait. Until then, outlay refuses to run on GNOME and KDE with a clear message. |
-| Profiles on Wayland | **kanshi config.** `w`/`e`, `outlay apply` and `outlay save` read and write profile blocks in `~/.config/kanshi/config`, keeping every other byte. kanshi re-applies them on hotplug. X11 keeps its `~/.screenlayout` scripts. |
+| Profiles on Wayland | **`wlr-randr` scripts in `layouts_dir`.** `w`/`e`, `outlay apply` and `outlay save` read and write `<layouts_dir>/<name>.sh`, as on X11, with one `wlr-randr` call instead of an `xrandr` one. kanshi is not a profile store: outlay writes into its config only for the apply through kanshi. |
 | Scale editing | **Both backends.** A scale picker plus `:scale <f>`. On X11 it is `--scale`; on Wayland it is the compositor's own scale. Neighbours re-flow. |
 | Live test target | **Headless sway only.** The developer stays on X11, so there is no everyday compositor to smoke-test against. |
 | Talking to the compositor | **The protocol directly,** through the pure-Rust `wayland-client`. There is no run-time `wlr-randr`. Wayland sessions need no other program, and releases stay fully static. |
@@ -86,9 +86,10 @@ wlroots has served v4 since 0.17.
   - outlay assumes the preferred mode's size at rate 0, marked custom and `assumed`, in
     `capture::output`; the client compares against the same mode (`running`), so it never sends
     one for that head.
-  - The kanshi writer saves that head's line without `mode`, so kanshi sends none and the
-    compositor's monitor rule keeps the rate; `capture::write` leaves the mode out, as Hyprland
-    does. A mode the user picks is listed, not assumed, and is saved as before.
+  - The profile script and the kanshi writer save that head without a mode (no `--mode`, no
+    `mode`), so nothing sends one and the compositor's monitor rule keeps the rate;
+    `capture::write` leaves the mode out, as Hyprland does. A mode the user picks is listed, not
+    assumed, and is saved as before.
   - It still fails when no mode has a size.
 - **Hyprland lists a stand-in head while no monitor is on.** After an undock that leaves the
   laptop panel off, the heads are the panel (off) and `FALLBACK`: enabled, 1920x1080@60, no make,
@@ -141,7 +142,8 @@ wlroots has served v4 since 0.17.
     `main.c`), checks the result and runs the usual countdown. No confirmation puts the old
     config bytes back and reloads again; `revert.sh` does the same through
     `outlay restore --kanshi-undo FILE BACKUP`. `outlay apply <profile>` only names kanshi and
-    suggests `kanshictl switch`. kanshi sets only what a profile names, so a revert through an
+    suggests stopping it, or saving the layout into kanshi's profile and `kanshictl reload`.
+    kanshi sets only what a profile names, so a revert through an
     old profile without `scale` or `transform` leaves those as the new layout set them; the
     direct restore follows, which Hyprland ignores in turn.
 
@@ -249,13 +251,15 @@ src/backend/mod.rs     Backend trait, Caps, Kind, Verdict, ApplyOutcome, detect(
 src/backend/plan.rs    Plan: the neutral, self-contained "what to set", built from a Layout or a Snapshot
 src/backend/fixture.rs FixtureBackend (simulates a Plan, both kinds) and DryRun
 src/model/edid.rs      EDID decoding, moved from src/xrandr/edid.rs (pure); Identity next to it
-src/xrandr/            XrandrCli, parse.rs, command.rs (Plan → argv / text, argv → Plan helper), script.rs
+src/xrandr/            XrandrCli, parse.rs, command.rs (Plan → argv / text, argv → Plan helper), script.rs (xrandr calls)
 src/wayland/mod.rs     WlrBackend: the zwlr_output_manager_v1 client
 src/wayland/capture.rs JSON capture ↔ Snapshot (fixtures, `dump`, the Wayland revert.sh)
-src/wayland/command.rs Plan → equivalent `wlr-randr` command line (popup, `y`, `apply -n`)
-src/wayland/kanshi.rs  kanshi config parser, block writer, save that keeps other bytes
+src/wayland/command.rs Plan → equivalent `wlr-randr` command line (popup, `y`, `apply -n`), Layout → the profile script's call
+src/wayland/script.rs  wlr-randr calls of a profile script
+src/wayland/kanshi.rs  kanshi config parser, block writer, save that keeps other bytes (apply through kanshi)
 src/model/profile.rs   neutral profile spec (moved out of xrandr/script.rs) → Layout
-src/profiles.rs        ProfileStore: Screenlayout(dir) | Kanshi(file)
+src/script.rs          profile scripts: logical lines, identity lines, the save that keeps other lines
+src/profiles.rs        ProfileStore { dir, kind }: the scripts of one kind in layouts_dir
 ```
 
 ### The neutral model (phase W1)
@@ -434,9 +438,8 @@ pub struct On {
     `complete` (`:204`) takes caps, so `same-as`, `:primary` and `y`/`xy` are hidden on Wayland.
   - **Inference** makes no `Same` links when `!caps.mirror`, so identical rectangles show as an
     overlap warning.
-  - **Profiles** (`w`, `e`, `outlay apply`, `outlay save`) are refused on Wayland until W8: "kanshi
-    profiles arrive in the next version." `Profile::layout` would otherwise put an X11 `Scaling`
-    into a Wayland layout (`src/xrandr/script.rs:534`).
+  - **Profiles** (`w`, `e`, `outlay apply`, `outlay save`) are wlr-randr scripts on Wayland (see
+    "Profiles").
   - **`list` and `show`** drop the "not connected" section, show the layout size instead of
     "screen … of max …", and use `150%` badges.
 - **Validation on Wayland:**
@@ -551,36 +554,44 @@ pub struct On {
   `--output N --on|--off --mode WxH@R.RRRHz|--custom-mode … --pos X,Y --transform T --scale S`.
   `y` and `apply -n` use the same text.
 
-### Profiles: kanshi (phases W7 and W8)
+### Profiles: wlr-randr scripts
 
-- **W7: neutral spec and store.**
-  - Move `Profile`, `Entry` and `Profile::layout(snap, remap)` from `src/xrandr/script.rs` into
-    `src/model/profile.rs`.
-  - `Entry.target` becomes `Name(String) | Description(glob) | Any`.
-  - `Entry.mode` becomes a `ModeRequest`: a name with a rate, an XID, or preferred.
-  - `Entry.scaling` becomes a `Scaling`.
-  - `script.rs` and `kanshi.rs` both produce the spec.
-  - `line_diff` and `write_atomic` move to a shared module.
-  - `Settings` keeps both `layouts_dir` and `kanshi_config`. It is built before any query
-    (`src/cli.rs:101-131`), so the Session picks the `ProfileStore` from `app.snap.caps.kind` each
-    time it needs it (`src/tui/session.rs:199-281`, `src/profile.rs`).
-- **W8: kanshi.**
-  - **Location:** config key `kanshi_config` (default `~/.config/kanshi/config`) and flag
-    `--kanshi-config FILE`. Add both to `Config` and its `Default` (`deny_unknown_fields`), to the
-    config sample in `docs/PLAN.md`, and to the README.
-  - **Parsing** is lenient: problems become warnings, as in `script.rs`.
-    - It handles comments, quoted strings, braces, and inline or block outputs.
-    - It follows `include` when reading.
-    - `exec`, global `output` defaults, `alias` and `...output` stay in the text; the editor
-      ignores them, with a note.
-    - `mode WxH@R` picks the nearest rate. Without `@R`, do what kanshi's source does (check
-      whether that is the highest rate).
-  - **Matching criteria:**
-    - names match exactly;
-    - descriptions are built as kanshi builds them (`Make Model Serial`, with `Unknown` for a
-      missing field) and matched as globs;
-    - `*` takes any one head not yet matched;
-    - an unmatched entry opens the existing remap dialog.
+- **Store.** `ProfileStore { dir, kind }` is `<layouts_dir>/<name>.sh` on both kinds. `Settings`
+  is built before any query (`src/cli.rs`), so the Session builds the store from
+  `app.snap.caps.kind` each time it needs it (`src/tui/session.rs`, `src/profile.rs`).
+  `kanshi_config` (default `~/.config/kanshi/config`; flag `--kanshi-config FILE`) is only for the
+  apply through kanshi.
+- **Format** (one `wlr-randr` call, one `--output` group per line):
+  ```
+  #!/bin/sh
+  # generated by outlay 0.3.0
+  # outlay: eDP-1 = BOE 0x0BCA Unknown
+  # outlay: DP-3 = Dell Inc. DELL U2719D 7LQ2M43
+  wlr-randr --output eDP-1 --on --mode 2880x1800@60.001Hz --pos 560,1440 --transform normal --scale 2 \
+            --output DP-3 --on --mode 2560x1440@143.912Hz --pos 0,0 --transform normal --scale 1
+  ```
+  - The groups come from the same code as the apply's command text (`wayland::command`), so the
+    script is that command with line breaks. A head on an assumed mode has no `--mode`.
+  - Identity lines are the ones X11 scripts have: `outlay watch` fits a profile to the
+    monitors, not the ports.
+- **Reading.** `src/script.rs` splits the logical lines and reads the identity lines;
+  `xrandr/script.rs` and `wayland/script.rs` read the calls of their program into the neutral
+  `Profile` (`src/model/profile.rs`: entries by name, description glob or `*`).
+  - Parsing is lenient: what it cannot read becomes a warning, as for xrandr.
+  - `Profile.kind` is the program the script calls (`None` for neither). The store lists the
+    scripts of its own kind, and those of neither, sorted by name.
+  - An unmatched entry opens the remap dialog.
+- **Saving.** The script's own call is replaced and every other line stays byte for byte, as on
+  X11. The write is atomic, after a diff and a confirmation when the file exists. A script of the
+  other kind with the same name shows up as that diff.
+- **The kanshi writer** (`src/wayland/kanshi.rs`) stays for the apply through kanshi, which saves
+  the layout into the profile kanshi holds:
+  - **Parsing** is lenient: problems become warnings. It handles comments, quoted strings,
+    braces, inline or block outputs, and follows `include`. `exec`, `...output` and `$alias`es
+    are noted and left to kanshi; global `output` defaults are resolved.
+  - **Matching criteria:** names match exactly; descriptions are built as kanshi builds them
+    (`Make Model Serial`, with `Unknown` for a missing field) and matched as globs; `*` takes
+    any one head not yet matched.
   - **Saving** (one block):
     ```
     # generated by outlay 0.2.0
@@ -590,29 +601,14 @@ pub struct On {
         output HDMI-A-1 disable
     }
     ```
-    - The block lists every connected head.
-    - **Criteria:** an existing entry keeps the criteria the user wrote. A new entry uses the name
-      for built-in panels and for heads without make, model and serial; otherwise the quoted
-      description.
-    - Only this profile's block (and its `# generated` comment) is replaced, or a new block is
-      appended. Every other byte stays.
-    - The write is atomic, after a diff and a confirmation, as for scripts. It goes into the file
-      that holds the profile, even an `include`d one.
-    - The status line adds "Run `kanshictl reload` so kanshi uses it." `w` never runs it; only
-      the editor's apply through kanshi (see "Hyprland: the editor applies through kanshi")
-      reloads kanshi, after asking.
-    - **Settled in W8:** a new profile appended to an existing config also asks first, with the
-      diff, since the file changes. Comments, `exec` and `...output` lines inside a rewritten
-      block stay; only its `output` directives are replaced or removed.
+    - The block lists every connected head. An existing entry keeps the criteria the user wrote;
+      a new entry uses the name for built-in panels and for heads without make, model and
+      serial, else the quoted description.
+    - Only this profile's block (and its `# generated` comment) is replaced. Every other byte
+      stays; comments, `exec` and `...output` lines inside the block stay too.
     - **Transform names (decided with the user in session F):** on Wayland the details panel,
       `show` and the apply diff say `90 (left)`, and `:rotate` takes `90`, `180` and `270` too.
       The table moved to `src/model/orientation.rs`.
-  - **Commands.** `outlay apply <profile>` and `outlay save <profile>` use the kanshi config on
-    Wayland, and `w`/`e` list its profiles with mini previews. This lifts W4's refusal.
-  - **Check with the user's OK** (it needs `pacman -S kanshi`): run kanshi against headless sway
-    with a matching profile. Does it re-apply its profile on every `done`? If so, it undoes
-    outlay's apply during the countdown, and the README must say so. If it does not, record that
-    fact in `MISTAKES.md`.
 
 ### Distribution
 
@@ -786,32 +782,33 @@ real compositor.
   - Check the results with `swaymsg`.
 - **Fixture:** capture `tests/fixtures/wayland/headless-sway.json` with `outlay dump`.
 
-### Session F: kanshi profiles and docs
+### Session F: Wayland profiles and docs
 
 **W7 `refactor: a neutral profile spec and store`.**
-- As in "Profiles: kanshi". No behaviour change on X11: `tests/profiles.rs` and the script round
-  trip (`tests/properties.rs:290-300`) pass unchanged.
+- As in "Profiles: wlr-randr scripts". No behaviour change on X11: `tests/profiles.rs` and the
+  script round trip (`tests/properties.rs:290-300`) pass unchanged.
 
-**W8 `feat: kanshi profiles`.**
-- `src/wayland/kanshi.rs`, the store, the config key and flag, `w`/`e`, `apply`/`save` on Wayland,
-  the remap by name or description, and the kanshi interplay check.
+**W8 `feat: Wayland profiles`.**
+- The wlr-randr scripts, the store, `w`/`e`, `apply`/`save` on Wayland, the remap by name or
+  description, and the kanshi interplay check (`src/wayland/kanshi.rs`, the config key and flag).
 - **Fixtures:** synthetic configs in `tests/fixtures/kanshi/`, built from the kanshi(5) examples.
   They cover several profiles, `include`, `exec`, comments, block and inline outputs, description
   criteria, `*` and `...output`.
 - **Tests:**
-  - parsing each fixture;
-  - saving keeps every other byte (golden diff);
-  - Layout → block → parse round trip (positions, modes, scale, transform);
+  - parsing each kanshi fixture;
+  - saving into kanshi's config keeps every other byte (golden diff);
+  - Layout → kanshi block → parse round trip (positions, modes, scale, transform);
+  - Layout → wlr-randr script → parse round trip;
   - the criteria rules;
   - the remap of an unknown description;
   - `w`/`e` through the Session with temporary files;
-  - CLI `apply -n` and `save` with `--kanshi-config`.
+  - CLI `apply -n` and `save` with `--layouts-dir`.
 
 **W9 `docs: wayland`.**
 - **README.** A "Wayland" section:
   - which compositors work and which don't yet;
   - what differs: no primary, no mirroring, the scale direction and `150%`;
-  - kanshi profiles;
+  - the wlr-randr profile scripts;
   - how long a change lasts on each compositor, including the Hyprland caveat and the kanshi
     interplay found in W8;
   - `revert.sh` and `restore`.

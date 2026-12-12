@@ -1832,37 +1832,24 @@ fn an_ignored_wayland_apply_names_kanshis_profile() {
     rig.press("1<lt><lt>a<Enter>");
     let holds = "kanshi's profile `home` holds these displays: kanshi set them first, and the \
                  compositor keeps the first program's settings (Hyprland does).";
-    assert_eq!(
-        rig.message(),
-        format!(
-            "{IGNORED} | {holds} | Save the layout into `home` (w), then run `kanshictl reload` \
-             to let kanshi apply it."
-        )
-    );
+    let advice = "Stop kanshi, or save the layout into kanshi's profile `home` and run \
+                  `kanshictl reload`.";
+    assert_eq!(rig.message(), format!("{IGNORED} | {holds} | {advice}"));
     assert_eq!(kanshi.reloads(), 0, "outlay only says so");
     assert!(!rig.session.awaiting_answer());
 
-    // The editor holds another profile: kanshi switches to it.
-    let backend = Fake::wayland().then(Next::Ignores);
-    let mut rig = Rig::new(&backend, with_kanshi(&kanshi));
-    rig.session.app.profile = Some("nomad".to_owned());
-    rig.press("1<lt><lt>a<Enter>");
-    assert_eq!(
-        rig.message(),
-        format!("{IGNORED} | {holds} | Run `kanshictl switch nomad` to let kanshi apply it.")
-    );
-
-    // The profile kanshi holds: a switch to it does nothing, a reload applies it again.
-    let backend = Fake::wayland().then(Next::Ignores);
-    let mut rig = Rig::new(&backend, with_kanshi(&kanshi));
-    rig.session.app.profile = Some("home".to_owned());
-    rig.press("1<lt><lt>a<Enter>");
-    assert_eq!(
-        rig.message(),
-        format!(
-            "{IGNORED} | {holds} | Run `kanshictl reload` to let kanshi apply `home` as saved."
-        )
-    );
+    // The profile the editor holds is outlay's own script, not kanshi's: the advice is the same.
+    for editor_profile in ["nomad", "home"] {
+        let backend = Fake::wayland().then(Next::Ignores);
+        let mut rig = Rig::new(&backend, with_kanshi(&kanshi));
+        rig.session.app.profile = Some(editor_profile.to_owned());
+        rig.press("1<lt><lt>a<Enter>");
+        assert_eq!(
+            rig.message(),
+            format!("{IGNORED} | {holds} | {advice}"),
+            "{editor_profile}"
+        );
+    }
     assert_eq!(kanshi.reloads(), 0);
 }
 
@@ -1920,7 +1907,7 @@ impl Desk {
     fn new(scratch: &Scratch, backend: &Fake, earlier: &str, kanshi: FakeKanshi) -> Self {
         std::fs::create_dir_all(&scratch.dir).unwrap();
         let config = scratch.dir.join("config");
-        let old = format!("{earlier}{}", block(backend, &config, "home"));
+        let old = format!("{earlier}{}", block(backend, "home"));
         std::fs::write(&config, &old).unwrap();
         let kanshi = Arc::new(FakeKanshi {
             current: Mutex::new(Some("home".to_owned())),
@@ -1948,10 +1935,14 @@ impl Desk {
 }
 
 /// A profile block `name` that holds the displays of `backend` as they are.
-fn block(backend: &Fake, config: &std::path::Path, name: &str) -> String {
+fn block(backend: &Fake, name: &str) -> String {
     let snap = backend.query().unwrap();
     let layout = Layout::from_snapshot(&snap).0;
-    kanshi::save(None, config, name, &layout, &snap).1
+    let empty = kanshi::parse(
+        std::path::Path::new("/k/config"),
+        &format!("profile {name} {{\n}}\n"),
+    );
+    kanshi::rewrite(&empty, &empty.profiles[0], &layout, &snap)
 }
 
 /// The edit the compositor ignores: eDP-1 to 150% and 240 px to the left.
@@ -2231,8 +2222,8 @@ fn an_anonymous_or_missing_profile_only_reports() {
     assert_eq!(
         rig.message(),
         format!(
-            "{ignored} | {} | Save the layout into `work` (w), then run `kanshictl reload` to let \
-             kanshi apply it. | outlay cannot apply it through kanshi: {} has no profile `work`, \
+            "{ignored} | {} | Stop kanshi, or save the layout into kanshi's profile `work` and run \
+             `kanshictl reload`. | outlay cannot apply it through kanshi: {} has no profile `work`, \
              so kanshi may read another file.",
             holds("work"),
             desk.config.display()
@@ -2268,10 +2259,7 @@ fn an_anonymous_or_missing_profile_only_reports() {
 fn an_earlier_fitting_profile_only_reports() {
     let scratch = Scratch::new("kanshi-earlier");
     let backend = Fake::wayland().then(Next::Ignores);
-    let earlier = format!(
-        "{}\n",
-        block(&backend, &scratch.dir.join("config"), "first")
-    );
+    let earlier = format!("{}\n", block(&backend, "first"));
     let desk = Desk::new(&scratch, &backend, &earlier, FakeKanshi::default());
     let mut rig = Rig::new(&backend, desk.settings.clone());
     rig.press(EDIT);
@@ -2356,8 +2344,8 @@ fn outlay_apply_never_asks() {
     let message = rig.message();
     assert!(
         message.ends_with(&format!(
-            " | {} | Save the layout into `home` (w), then run `kanshictl reload` to let kanshi \
-             apply it.",
+            " | {} | Stop kanshi, or save the layout into kanshi's profile `home` and run \
+             `kanshictl reload`.",
             holds("home")
         )),
         "{message}"

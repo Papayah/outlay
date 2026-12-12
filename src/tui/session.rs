@@ -21,7 +21,7 @@ use crate::files::{line_diff, write_atomic, write_atomic_unsynced};
 use crate::model::layout::{restore_mismatches, unplugged};
 use crate::model::validate::Severity;
 use crate::model::{Kind, Snapshot};
-use crate::profiles::ProfileStore;
+use crate::profiles::{self, ProfileStore};
 use crate::wayland;
 use crate::wayland::kanshi;
 use crate::wayland::kanshictl::{CtlError, KanshiCtl, Status, put_back, settle};
@@ -31,7 +31,6 @@ use crate::xrandr::command;
 use super::app::{
     App, ApplyRequest, Effect, KanshiPlan, Message, ProfileItem, RevertReason, SavePlan, UiMode,
 };
-use super::keys::{Action, Context};
 
 /// Where input comes from, as far as the session cares: after an apply returns, keys pressed
 /// while the screens were dark are thrown away.
@@ -51,9 +50,9 @@ pub struct Settings {
     pub hooks: Vec<String>,
     /// How long each hook may run before it is stopped.
     pub hook_timeout: Duration,
-    /// Where screenlayout scripts live (X11). Unset, `w` and `e` only report that.
+    /// Where profile scripts live, on X11 and on Wayland. Unset, `w` and `e` only report that.
     pub layouts_dir: Option<PathBuf>,
-    /// kanshi's config file (Wayland). Unset, `w` and `e` only report that.
+    /// kanshi's config file (Wayland), for the apply through kanshi. Unset, there is none.
     pub kanshi_config: Option<PathBuf>,
     /// The program a Wayland `revert.sh` runs (`PROGRAM restore -`): outlay itself. Unset, it
     /// is `outlay` on `PATH`.
@@ -306,19 +305,15 @@ impl<'a> Session<'a> {
     /// Where profiles live for the display server the editor shows; says why when there is no
     /// such place.
     fn store(&mut self) -> Option<ProfileStore> {
-        let kind = self.app.snap.caps.kind;
-        let settings = &self.settings;
-        match ProfileStore::for_kind(
-            kind,
-            settings.layouts_dir.as_deref(),
-            settings.kanshi_config.as_deref(),
-        ) {
-            Ok(store) => Some(store),
-            Err(why) => {
-                self.app.say(Severity::Warning, why);
-                None
-            }
+        let store = self.settings.layouts_dir.clone().map(|dir| ProfileStore {
+            dir,
+            kind: self.app.snap.caps.kind,
+        });
+        if store.is_none() {
+            self.app
+                .say(Severity::Warning, "No layouts directory is set.");
         }
+        store
     }
 
     fn list_profiles(&mut self) {
@@ -328,7 +323,7 @@ impl<'a> Session<'a> {
         let stored = match store.list() {
             Ok(stored) => stored,
             Err(err) => {
-                let text = format!("Could not read {}: {err}.", tilde(store.location()));
+                let text = format!("Could not read {}: {err}.", tilde(&store.dir));
                 self.app.say(Severity::Error, text);
                 return;
             }
@@ -337,7 +332,7 @@ impl<'a> Session<'a> {
             .into_iter()
             .map(|s| ProfileItem::new(&self.app.snap, s))
             .collect();
-        self.app.open_profiles(items, &tilde(store.location()));
+        self.app.open_profiles(items, &tilde(&store.dir));
     }
 
     fn open_profile(&mut self, name: &str) {
@@ -391,13 +386,8 @@ impl<'a> Session<'a> {
     }
 
     fn write_profile(&mut self, plan: &SavePlan) {
-        let Some(store) = self.store() else {
-            return;
-        };
-        match store.write(&plan.path, &plan.text) {
-            Ok(()) => self
-                .app
-                .saved(plan.name.clone(), &tilde(&plan.path), store.after_save()),
+        match profiles::write(&plan.path, &plan.text) {
+            Ok(()) => self.app.saved(plan.name.clone(), &tilde(&plan.path)),
             Err(err) => {
                 let text = format!("Could not write {}: {err}.", tilde(&plan.path));
                 self.app.say(Severity::Error, text);
@@ -536,7 +526,7 @@ impl<'a> Session<'a> {
                             }
                         }
                     }
-                    problems.extend(self.kanshi_hint(&name));
+                    problems.extend(Self::kanshi_hint(&name));
                     problems.extend(why);
                 }
             }
@@ -628,19 +618,16 @@ impl<'a> Session<'a> {
         {
             return Err(format!("kanshi would pick `{}` after a reload", other.name));
         }
-        let save = ProfileStore::Kanshi(main.to_owned())
-            .save(name, &request.layout, before)
-            .map_err(|err| err.to_string())?;
-        let old = save
-            .old
-            .ok_or_else(|| format!("could not read {}", tilde(&save.path)))?;
+        let block = &config.profiles[at];
+        let (path, old) = config.files[block.file].clone();
+        let text = kanshi::rewrite(&config, block, &request.layout, before);
         Ok(KanshiPlan {
             profile: name.to_owned(),
             save: SavePlan {
-                diff: line_diff(&old, &save.text),
-                name: save.name,
-                path: save.path,
-                text: save.text,
+                diff: line_diff(&old, &text),
+                name: name.to_owned(),
+                path,
+                text,
             },
             old,
             request: request.clone(),
@@ -895,31 +882,17 @@ impl<'a> Session<'a> {
 
     /// Why an apply that went through changed nothing while kanshi's profile `name` holds the
     /// displays, and how to get the layout through kanshi.
-    fn kanshi_hint(&self, name: &str) -> Vec<String> {
-        let mut lines = vec![format!(
-            "kanshi's profile `{name}` holds these displays: kanshi set them first, and the \
-             compositor keeps the first program's settings (Hyprland does)."
-        )];
-        lines.push(match &self.app.profile {
-            Some(other) if other != name => {
-                format!("Run `kanshictl switch {other}` to let kanshi apply it.")
-            }
-            // A switch to the profile kanshi has applied does nothing; a reload applies it again.
-            Some(_) => format!("Run `kanshictl reload` to let kanshi apply `{name}` as saved."),
-            None => {
-                let save = self
-                    .app
-                    .keymap
-                    .key_for(Context::Normal, Action::Save)
-                    .map(|key| format!(" ({key})"))
-                    .unwrap_or_default();
-                format!(
-                    "Save the layout into `{name}`{save}, then run `kanshictl reload` to let \
-                     kanshi apply it."
-                )
-            }
-        });
-        lines
+    fn kanshi_hint(name: &str) -> Vec<String> {
+        vec![
+            format!(
+                "kanshi's profile `{name}` holds these displays: kanshi set them first, and the \
+                 compositor keeps the first program's settings (Hyprland does)."
+            ),
+            format!(
+                "Stop kanshi, or save the layout into kanshi's profile `{name}` and run \
+                 `kanshictl reload`."
+            ),
+        ]
     }
 
     /// What has the keyboard focus (a window or a workspace), if the window manager says.
