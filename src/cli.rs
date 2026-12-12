@@ -50,12 +50,13 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "SECONDS")]
     pub revert_timeout: Option<u64>,
 
-    /// Where profiles live on X11 [default: ~/.screenlayout, or layouts_dir from the config]
+    /// Where profiles live, on X11 and on Wayland [default: ~/.screenlayout, or layouts_dir from
+    /// the config]
     #[arg(long, global = true, value_name = "DIR")]
     pub layouts_dir: Option<PathBuf>,
 
-    /// The kanshi config, where profiles live on Wayland [default: $XDG_CONFIG_HOME/kanshi/config,
-    /// or kanshi_config from the config]
+    /// kanshi's config, for the apply through kanshi [default: $XDG_CONFIG_HOME/kanshi/config, or
+    /// kanshi_config from the config]
     #[arg(long, global = true, value_name = "FILE")]
     pub kanshi_config: Option<PathBuf>,
 
@@ -70,14 +71,14 @@ pub enum Command {
     Show,
     /// List outputs, then resolutions with their rates
     List,
-    /// Apply a profile (<layouts-dir>/<PROFILE>.sh or a path on X11, a kanshi profile on
-    /// Wayland) with the automatic revert; with -n, print the command only
+    /// Apply a profile (<layouts-dir>/<PROFILE>.sh or a path) with the automatic revert; with -n,
+    /// print the command only
     Apply {
         /// A profile name, or a path to a script
         profile: String,
     },
-    /// Save the live layout as a profile (an arandr-compatible script on X11, a block in the
-    /// kanshi config on Wayland); with -n, print the file only
+    /// Save the live layout as a profile (a script calling xrandr on X11, wlr-randr on Wayland);
+    /// with -n, print the file only
     Save {
         /// A profile name, or a path to a script
         profile: String,

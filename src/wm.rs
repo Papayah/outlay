@@ -104,7 +104,7 @@ impl Wm {
             .into_iter()
             .find_map(|name| env(name).filter(|v| !v.is_empty()))
             .map(Self::new)
-            .or_else(|| hyprland_socket(env).map(Self::hyprland))
+            .or_else(|| hyprland_instance(env).map(|dir| Self::hyprland(dir.join(".socket.sock"))))
     }
 
     /// What has the keyboard focus: a window, or a workspace with none. Only i3 and sway say.
@@ -243,11 +243,11 @@ impl Wm {
     }
 }
 
-/// Hyprland's control socket, when the instance `$HYPRLAND_INSTANCE_SIGNATURE` names is the
-/// compositor behind `$WAYLAND_DISPLAY`: its `hyprland.lock` holds its pid and the name of its
-/// Wayland socket. A session variable alone could send requests to the Hyprland around a nested
-/// compositor.
-fn hyprland_socket(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+/// The runtime directory of the Hyprland instance `$HYPRLAND_INSTANCE_SIGNATURE` names, when it
+/// is the compositor behind `$WAYLAND_DISPLAY`: its `hyprland.lock` holds its pid and the name of
+/// its Wayland socket. A session variable alone could send requests to the Hyprland around a
+/// nested compositor.
+pub(crate) fn hyprland_instance(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let set = |name: &str| env(name).filter(|v| !v.is_empty());
     let runtime = PathBuf::from(set("XDG_RUNTIME_DIR")?);
     let instance = runtime
@@ -257,7 +257,7 @@ fn hyprland_socket(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let its_display = lock.lines().nth(1).filter(|name| !name.is_empty())?;
     // A relative `WAYLAND_DISPLAY` is a name in the runtime directory.
     let ours = runtime.join(set("WAYLAND_DISPLAY")?);
-    (ours == runtime.join(its_display)).then(|| instance.join(".socket.sock"))
+    (ours == runtime.join(its_display)).then_some(instance)
 }
 
 /// A window of Hyprland's `clients` or `activewindow`, if it floats and is not fullscreen: its

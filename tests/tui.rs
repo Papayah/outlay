@@ -1066,7 +1066,7 @@ fn profile_item(app: &App, name: &str) -> outlay::tui::app::ProfileItem {
     let stored = outlay::profiles::Stored {
         name: name.to_owned(),
         path: format!("/layouts/{name}.sh").into(),
-        profile: outlay::xrandr::script::Profile::parse(&text),
+        profile: outlay::model::profile::Profile::parse(&text),
     };
     outlay::tui::app::ProfileItem::new(&app.snap, stored)
 }

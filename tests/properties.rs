@@ -3,14 +3,14 @@
 mod common;
 
 use common::{Out, desk, desk_wl, off, on};
-use outlay::model::Snapshot;
 use outlay::model::geometry::Dir;
 use outlay::model::history::History;
 use outlay::model::layout::Layout;
 use outlay::model::links::{Align, Side};
-use outlay::wayland::kanshi;
+use outlay::model::profile::Profile;
+use outlay::model::{Kind, Snapshot};
+use outlay::profiles::ProfileStore;
 use outlay::xrandr::command;
-use outlay::xrandr::script::Profile;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
@@ -431,7 +431,7 @@ proptest! {
     }
 
     #[test]
-    fn a_saved_kanshi_profile_loads_back_the_same(outs in arb_desk_wl(), edits in prop::collection::vec(arb_edit_wl(), 0..20)) {
+    fn a_saved_wayland_script_loads_back_the_same(outs in arb_desk_wl(), edits in prop::collection::vec(arb_edit_wl(), 0..20)) {
         let snap = desk_wl(&outs);
         let mut layout = Layout::inferred(&snap);
         for edit in edits.iter().filter(|e| !matches!(e, Edit::Undo | Edit::Redo)) {
@@ -439,15 +439,19 @@ proptest! {
         }
         layout.infer_links();
         layout.restore = vec![None; layout.len()];
-        let path = std::path::Path::new("/k/config");
-        let (_, text) = kanshi::save(None, path, "p", &layout, &snap);
-        let config = kanshi::parse(path, &text);
-        prop_assert!(config.problems.is_empty(), "{:?}", config.problems);
-        let profile = &config.find("p").unwrap().profile;
+        let store = ProfileStore {
+            dir: std::path::PathBuf::from("/nonexistent/outlay-proptest"),
+            kind: Kind::Wayland,
+        };
+        let text = store.save("p", &layout, &snap).unwrap().text;
+        let profile = Profile::parse(&text);
+        prop_assert_eq!(profile.kind, Some(Kind::Wayland));
         prop_assert!(profile.warnings.is_empty(), "{:?}", profile.warnings);
-        let (mut loaded, notes) = profile.layout(&snap, &Vec::new());
+        let remap = profile.fit(&snap);
+        prop_assert!(remap.is_some(), "the saved profile fits its own displays: {}", text);
+        let (mut loaded, notes) = profile.layout(&snap, &remap.unwrap());
         prop_assert!(notes.is_empty(), "{:?}", notes);
-        // A block says only `disable` for an output that is off, not where it was.
+        // A script says only `--off` for an output that is off, not where it was.
         for i in 0..layout.len() {
             if !layout.is_enabled(i) && !loaded.is_enabled(i) {
                 loaded.outputs[i] = layout.outputs[i].clone();

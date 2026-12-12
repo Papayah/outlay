@@ -1816,14 +1816,10 @@ impl App {
         self.mode = UiMode::KanshiHolds(Box::new(plan));
     }
 
-    /// The profile was written; `then` is what to do next, if anything.
-    pub fn saved(&mut self, name: String, shown: &str, then: Option<&str>) {
+    /// The profile was written.
+    pub fn saved(&mut self, name: String, shown: &str) {
         self.profile = Some(name);
-        let text = match then {
-            Some(then) => format!("Saved {shown}. {then}"),
-            None => format!("Saved {shown}."),
-        };
-        self.say(Severity::Info, text);
+        self.say(Severity::Info, format!("Saved {shown}."));
     }
 
     fn profiles_key(&mut self, action: Action) {

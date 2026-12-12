@@ -4,6 +4,7 @@
 use outlay::backend::{Backend, FixtureBackend, Plan, PrimaryRule};
 use outlay::model::layout::{Layout, restore_mismatches, unplugged};
 use outlay::model::{Connection, Dpi, PhysicalSize, Reflection, Rotation, Snapshot};
+use outlay::wayland;
 use outlay::wayland::capture::parse as parse_capture;
 use outlay::xrandr::command::argv_to_plan;
 use outlay::xrandr::{command, parse_verbose};
@@ -557,4 +558,126 @@ fn a_panned_primary_is_restored_as_primary() {
     assert!(restore_mismatches(&before, &after).is_empty());
     assert!(after.outputs[edp].primary && !after.outputs[hdmi].primary);
     assert_eq!(after.outputs[edp].active, before.outputs[edp].active);
+}
+
+const CONTINUATION: &str = " \\\n          ";
+
+fn joined(script_command: &str) -> String {
+    script_command.replace(CONTINUATION, " ")
+}
+
+fn kanshi_home_on_the_demo() -> Layout {
+    let snap = wayland_fixture("demo");
+    let config = wayland::kanshi::read(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kanshi/config"),
+    )
+    .unwrap();
+    let profile = config.find("home").unwrap().profile.clone();
+    let remap = profile.default_remap(&snap);
+    profile.layout(&snap, &remap).0
+}
+
+#[test]
+fn a_wayland_script_command_has_one_output_per_line() {
+    let layout = kanshi_home_on_the_demo();
+    assert_eq!(
+        wayland::command::script_command(&layout),
+        "wlr-randr --output eDP-1 --on --mode 2880x1800@60.001Hz --pos 560,1440 --transform normal --scale 2 \\\n          \
+         --output DP-3 --on --mode 2560x1440@143.912Hz --pos 0,0 --transform normal --scale 1 \\\n          \
+         --output DP-4 --off \\\n          \
+         --output HDMI-A-1 --on --mode 1920x1080@60.000Hz --pos 2560,0 --transform normal --scale 1"
+    );
+}
+
+#[test]
+fn a_wayland_script_command_is_the_plan_on_one_line() {
+    let layout = kanshi_home_on_the_demo();
+    let text = wayland::command::script_command(&layout);
+    assert!(!text.ends_with('\n'), "no final newline");
+    assert_eq!(
+        joined(&text),
+        wayland::command::command_line(&Plan::whole(&layout))
+    );
+}
+
+#[test]
+fn the_script_command_invariant_holds_on_every_capture() {
+    for name in [
+        "custom-mode",
+        "demo",
+        "disabled-head",
+        "headless-sway",
+        "hyprland-fallback",
+        "laptop-scaled",
+        "no-current-mode",
+        "no-serial",
+        "panel-off-alone",
+        "rotated",
+    ] {
+        let snap = wayland_fixture(name);
+        let layout = Layout::inferred(&snap);
+        let text = wayland::command::script_command(&layout);
+        assert_eq!(
+            joined(&text),
+            wayland::command::command_line(&Plan::whole(&layout)),
+            "{name}"
+        );
+        assert_eq!(
+            text.lines().count(),
+            layout.len(),
+            "{name}: one line per output"
+        );
+        for line in text.lines().skip(1) {
+            assert!(line.starts_with("          --output "), "{name}: {line:?}");
+        }
+        for line in text.lines().take(layout.len() - 1) {
+            assert!(line.ends_with(" \\"), "{name}: {line:?}");
+        }
+    }
+}
+
+#[test]
+fn a_wayland_script_command_keeps_rotation_scale_and_custom_modes() {
+    let rotated = Layout::inferred(&wayland_fixture("rotated"));
+    let text = wayland::command::script_command(&rotated);
+    let group = |text: &str, name: &str| {
+        text.split("--output ")
+            .find(|g| g.split_whitespace().next() == Some(name))
+            .unwrap_or_else(|| panic!("no group for {name}: {text}"))
+            .to_owned()
+    };
+    assert!(group(&text, "DP-1").contains("--transform 90 "), "{text}");
+    assert!(
+        group(&text, "DP-2").contains("--transform flipped-270"),
+        "{text}"
+    );
+    let scaled = Layout::inferred(&wayland_fixture("laptop-scaled"));
+    let text = wayland::command::script_command(&scaled);
+    assert!(
+        group(&text, "DP-1").split_whitespace().any(|w| w == "1.5"),
+        "{text}"
+    );
+    assert!(
+        group(&text, "eDP-1")
+            .split_whitespace()
+            .any(|w| w == "1.25"),
+        "{text}"
+    );
+    let custom = Layout::inferred(&wayland_fixture("custom-mode"));
+    let text = wayland::command::script_command(&custom);
+    assert!(text.contains("--custom-mode "), "{text}");
+}
+
+#[test]
+fn a_wayland_script_command_leaves_out_a_mode_outlay_only_assumed() {
+    let layout = Layout::inferred(&wayland_fixture("no-current-mode"));
+    let text = wayland::command::script_command(&layout);
+    assert!(
+        !text.contains("--mode") && !text.contains("--custom-mode"),
+        "{text}"
+    );
+    assert_eq!(
+        text,
+        "wlr-randr --output eDP-1 --on --pos 0,0 --transform normal --scale 1"
+    );
 }

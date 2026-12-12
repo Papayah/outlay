@@ -1,8 +1,7 @@
-//! Where profiles live. On X11 they are screenlayout scripts, one per file in a directory
-//! (`~/.screenlayout`); on Wayland they are the profile blocks of kanshi's config, which kanshi
-//! applies again whenever displays come and go. The editor (`w`, `e`) and `outlay apply`/`outlay
-//! save` all go through a [`ProfileStore`], picked by the kind of display server, so both read
-//! and write profiles alike.
+//! Where profiles live: one script per file in a directory (`~/.screenlayout`), calling `xrandr`
+//! on X11 and `wlr-randr` on Wayland. The editor (`w`, `e`) and `outlay apply`/`outlay save` all
+//! go through a [`ProfileStore`], picked by the kind of display server, so both read and write
+//! profiles alike.
 
 use std::fmt;
 use std::io;
@@ -10,21 +9,18 @@ use std::path::{Path, PathBuf};
 
 use crate::files::write_atomic;
 use crate::model::layout::Layout;
-use crate::model::profile::{Profile, description};
+use crate::model::profile::{Profile, Remap, description};
 use crate::model::{Kind, Snapshot};
-use crate::wayland::kanshi;
-use crate::xrandr::{command, script};
+use crate::script;
+use crate::wayland;
+use crate::xrandr::command;
 
-/// What the status line adds after a kanshi profile is saved: outlay never reloads kanshi.
-pub const KANSHI_RELOAD: &str = "Run `kanshictl reload` so kanshi uses it.";
-
-/// Where profiles are read from and saved to.
+/// Where profiles are read from and saved to: a directory of `#!/bin/sh` scripts,
+/// `<dir>/<name>.sh`, written for the `kind` of display server.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProfileStore {
-    /// A directory of `#!/bin/sh` scripts: `<dir>/<name>.sh`.
-    Screenlayout(PathBuf),
-    /// kanshi's config file, which holds every profile; it may include others.
-    Kanshi(PathBuf),
+pub struct ProfileStore {
+    pub dir: PathBuf,
+    pub kind: Kind,
 }
 
 /// A profile read from a store.
@@ -47,21 +43,42 @@ pub struct Save {
     pub text: String,
 }
 
-/// Why a profile could not be read.
+/// A profile file that could not be read, or that is a script for the other kind of display
+/// server.
 #[derive(Debug)]
 pub enum ReadError {
-    /// The file that should hold it could not be read.
-    Io { path: PathBuf, source: io::Error },
-    /// The kanshi config has no profile with this name.
-    Missing { name: String, path: PathBuf },
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    /// The script calls the program of `kind`, which is not the store's.
+    OtherKind {
+        path: PathBuf,
+        kind: Kind,
+    },
+}
+
+/// `shown calls wlr-randr, for Wayland; this is X11`, for a script of `kind` in a store of the
+/// other kind.
+fn other_kind_text(shown: &str, kind: Kind) -> String {
+    let this = match kind {
+        Kind::X11 => Kind::Wayland,
+        Kind::Wayland => Kind::X11,
+    };
+    format!(
+        "{shown} calls {}, for {}; this is {}",
+        script::program(kind),
+        kind.name(),
+        this.name()
+    )
 }
 
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => write!(f, "could not read {}: {source}", path.display()),
-            Self::Missing { name, path } => {
-                write!(f, "there is no profile {name} in {}", path.display())
+            Self::OtherKind { path, kind } => {
+                write!(f, "{}", other_kind_text(&path.display().to_string(), *kind))
             }
         }
     }
@@ -70,10 +87,9 @@ impl fmt::Display for ReadError {
 impl std::error::Error for ReadError {}
 
 impl ReadError {
-    /// The file the error is about.
     pub fn path(&self) -> &Path {
         match self {
-            Self::Io { path, .. } | Self::Missing { path, .. } => path,
+            Self::Io { path, .. } | Self::OtherKind { path, .. } => path,
         }
     }
 
@@ -81,34 +97,9 @@ impl ReadError {
     pub fn sentence(&self, shown: &str) -> String {
         match self {
             Self::Io { source, .. } => format!("Could not read {shown}: {source}."),
-            Self::Missing { name, .. } => format!("There is no profile {name} in {shown}."),
+            Self::OtherKind { kind, .. } => format!("{}.", other_kind_text(shown, *kind)),
         }
     }
-}
-
-/// kanshi's config, or `None` when there is none yet.
-fn read_kanshi(path: &Path) -> Result<Option<kanshi::Config>, ReadError> {
-    match kanshi::read(path) {
-        Ok(config) => Ok(Some(config)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(ReadError::Io {
-            path: path.to_owned(),
-            source,
-        }),
-    }
-}
-
-/// The profiles of a kanshi config.
-fn kanshi_profiles(config: kanshi::Config) -> Vec<Stored> {
-    config
-        .profiles
-        .into_iter()
-        .map(|block| Stored {
-            path: config.files[block.file].0.clone(),
-            name: block.name,
-            profile: block.profile,
-        })
-        .collect()
 }
 
 /// Reads a file that may not exist yet.
@@ -123,97 +114,67 @@ fn read_optional(path: &Path) -> Result<Option<String>, ReadError> {
     }
 }
 
+/// Writes a save, atomically. A new script is executable.
+pub fn write(path: &Path, text: &str) -> io::Result<()> {
+    write_atomic(path, text, 0o755)
+}
+
 impl ProfileStore {
-    /// The store for this kind of display server, or why there is none: screenlayout scripts
-    /// in `layouts_dir` on X11, the kanshi config at `kanshi_config` on Wayland.
-    pub fn for_kind(
-        kind: Kind,
-        layouts_dir: Option<&Path>,
-        kanshi_config: Option<&Path>,
-    ) -> Result<Self, &'static str> {
-        match kind {
-            Kind::X11 => layouts_dir
-                .map(|dir| Self::Screenlayout(dir.to_owned()))
-                .ok_or("No layouts directory is set."),
-            Kind::Wayland => kanshi_config
-                .map(|path| Self::Kanshi(path.to_owned()))
-                .ok_or("No kanshi config is set."),
-        }
-    }
-
-    /// The directory or file that holds the profiles.
-    pub fn location(&self) -> &Path {
-        match self {
-            Self::Screenlayout(dir) => dir,
-            Self::Kanshi(path) => path,
-        }
-    }
-
-    /// What the status line adds after a save.
-    pub fn after_save(&self) -> Option<&'static str> {
-        match self {
-            Self::Screenlayout(_) => None,
-            Self::Kanshi(_) => Some(KANSHI_RELOAD),
-        }
-    }
-
-    /// Every profile, in the order the picker lists them. A missing directory has none; files
-    /// that cannot be read are left out.
+    /// Every profile of this store's kind, sorted by name, in the order the picker lists them.
+    /// Scripts that call only the other kind's program are left out, a script that calls neither
+    /// is kept. A missing directory has none; files that cannot be read are left out.
     pub fn list(&self) -> io::Result<Vec<Stored>> {
-        match self {
-            Self::Screenlayout(dir) => {
-                let paths = match script::list_profiles(dir) {
-                    Ok(paths) => paths,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
-                    Err(err) => return Err(err),
-                };
-                Ok(paths
-                    .into_iter()
-                    .filter_map(|path| {
-                        let text = std::fs::read_to_string(&path).ok()?;
-                        Some(Stored {
-                            name: script::profile_name(&path),
-                            profile: Profile::parse(&text),
-                            path,
-                        })
+        let paths = match script::list_profiles(&self.dir) {
+            Ok(paths) => paths,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        Ok(paths
+            .into_iter()
+            .filter_map(|path| {
+                let text = std::fs::read_to_string(&path).ok()?;
+                let profile = Profile::parse(&text);
+                profile
+                    .kind
+                    .is_none_or(|kind| kind == self.kind)
+                    .then(|| Stored {
+                        name: script::profile_name(&path),
+                        profile,
+                        path,
                     })
-                    .collect())
-            }
-            Self::Kanshi(path) => match kanshi::read(path) {
-                Ok(config) => Ok(kanshi_profiles(config)),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-                Err(err) => Err(err),
-            },
-        }
+            })
+            .collect())
     }
 
-    /// One profile, by name; a script may also be named by its path.
+    /// The profiles that fit `snap`'s displays, each with its remap, in the order of
+    /// [`Self::list`].
+    pub fn fitting(&self, snap: &Snapshot) -> io::Result<Vec<(Stored, Remap)>> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter_map(|stored| {
+                let remap = stored.profile.fit(snap)?;
+                Some((stored, remap))
+            })
+            .collect())
+    }
+
+    /// One profile, by name; a script may also be named by its path. A script that calls only the
+    /// other kind's program is refused.
     pub fn read(&self, name: &str) -> Result<Stored, ReadError> {
-        match self {
-            Self::Screenlayout(dir) => {
-                let path = script::profile_path(dir, name);
-                match std::fs::read_to_string(&path) {
-                    Ok(text) => Ok(Stored {
-                        name: script::profile_name(&path),
-                        profile: Profile::parse(&text),
-                        path,
-                    }),
-                    Err(source) => Err(ReadError::Io { path, source }),
-                }
-            }
-            Self::Kanshi(path) => {
-                let config = kanshi::read(path).map_err(|source| ReadError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-                kanshi_profiles(config)
-                    .into_iter()
-                    .find(|s| s.name == name)
-                    .ok_or_else(|| ReadError::Missing {
-                        name: name.to_owned(),
-                        path: path.clone(),
-                    })
-            }
+        let path = script::profile_path(&self.dir, name);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(source) => return Err(ReadError::Io { path, source }),
+        };
+        let profile = Profile::parse(&text);
+        match profile.kind {
+            Some(kind) if kind != self.kind => Err(ReadError::OtherKind { path, kind }),
+            _ => Ok(Stored {
+                name: script::profile_name(&path),
+                profile,
+                path,
+            }),
         }
     }
 
@@ -221,61 +182,35 @@ impl ProfileStore {
     /// everything but the profile itself. An existing script also keeps its `--dpi` and
     /// `--fbmm` unless the layout sets its own.
     pub fn save(&self, name: &str, layout: &Layout, snap: &Snapshot) -> Result<Save, ReadError> {
-        match self {
-            Self::Screenlayout(dir) => {
-                let path = script::profile_path(dir, name);
-                let old = read_optional(&path)?;
-                let kept = old
-                    .as_deref()
-                    .map(|text| Profile::parse(text).physical)
-                    .filter(|_| layout.physical.is_empty());
-                let command = match kept {
-                    Some(physical) => command::script_command(&Layout {
-                        physical,
-                        ..layout.clone()
-                    }),
-                    None => command::script_command(layout),
-                };
-                let identities: Vec<(String, String)> = snap
-                    .outputs
-                    .iter()
-                    .filter(|o| o.is_connected())
-                    .map(|o| (o.name.clone(), description(o)))
-                    .collect();
-                let text = script::save_text(old.as_deref(), &identities, &command);
-                Ok(Save {
-                    name: script::profile_name(&path),
-                    path,
-                    old,
-                    text,
-                })
-            }
-            Self::Kanshi(main) => {
-                let config = read_kanshi(main)?;
-                let (path, text) = kanshi::save(config.as_ref(), main, name, layout, snap);
-                let old = match config
-                    .iter()
-                    .flat_map(|c| &c.files)
-                    .find(|(p, _)| *p == path)
-                {
-                    Some((_, text)) => Some(text.clone()),
-                    None => read_optional(&path)?,
-                };
-                Ok(Save {
-                    name: name.to_owned(),
-                    path,
-                    old,
-                    text,
-                })
-            }
-        }
-    }
-
-    /// Writes a save, atomically. A new script is executable.
-    pub fn write(&self, path: &Path, text: &str) -> io::Result<()> {
-        match self {
-            Self::Screenlayout(_) => write_atomic(path, text, 0o755),
-            Self::Kanshi(_) => write_atomic(path, text, 0o644),
-        }
+        let path = script::profile_path(&self.dir, name);
+        let old = read_optional(&path)?;
+        let kept = old
+            .as_deref()
+            .map(|text| Profile::parse(text).physical)
+            .filter(|_| layout.physical.is_empty());
+        let script_command = match self.kind {
+            Kind::X11 => command::script_command,
+            Kind::Wayland => wayland::command::script_command,
+        };
+        let command = match kept {
+            Some(physical) => script_command(&Layout {
+                physical,
+                ..layout.clone()
+            }),
+            None => script_command(layout),
+        };
+        let identities: Vec<(String, String)> = snap
+            .outputs
+            .iter()
+            .filter(|o| o.is_connected())
+            .map(|o| (o.name.clone(), description(o)))
+            .collect();
+        let text = script::save_text(old.as_deref(), &identities, &command);
+        Ok(Save {
+            name: script::profile_name(&path),
+            path,
+            old,
+            text,
+        })
     }
 }

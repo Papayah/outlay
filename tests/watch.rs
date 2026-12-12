@@ -9,10 +9,11 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Result;
 use common::{ix, unplugged};
 use outlay::backend::{ApplyOutcome, Backend, FixtureBackend, Plan};
-use outlay::model::Snapshot;
 use outlay::model::geometry::Rect;
 use outlay::model::layout::Layout;
+use outlay::model::profile::Remap;
 use outlay::model::validate::{Severity, validate};
+use outlay::model::{Kind, Snapshot};
 use outlay::profiles::{ProfileStore, Stored};
 use outlay::tui::app::Options;
 use outlay::tui::session::Settings;
@@ -33,15 +34,33 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
-/// Saves `layout` on `snap` as profile `name` in `dir`, as `w` does.
-fn save(dir: &Path, name: &str, layout: &Layout, snap: &Snapshot) {
-    let store = ProfileStore::Screenlayout(dir.to_owned());
-    let save = store.save(name, layout, snap).unwrap();
-    store.write(&save.path, &save.text).unwrap();
+fn store(dir: &Path, kind: Kind) -> ProfileStore {
+    ProfileStore {
+        dir: dir.to_owned(),
+        kind,
+    }
 }
 
-fn profiles(dir: &Path) -> Vec<Stored> {
-    ProfileStore::Screenlayout(dir.to_owned()).list().unwrap()
+/// Saves `layout` on `snap` as profile `name` in `dir`, as `w` does, for the kind of `snap`.
+fn save(dir: &Path, name: &str, layout: &Layout, snap: &Snapshot) {
+    save_as(store(dir, snap.caps.kind), name, layout, snap);
+}
+
+fn save_as(store: ProfileStore, name: &str, layout: &Layout, snap: &Snapshot) {
+    let save = store.save(name, layout, snap).unwrap();
+    outlay::profiles::write(&save.path, &save.text).unwrap();
+}
+
+/// The profiles of `dir` that fit `snap`, with their remaps.
+fn profiles(dir: &Path, snap: &Snapshot) -> Vec<(Stored, Remap)> {
+    store(dir, snap.caps.kind).fitting(snap).unwrap()
+}
+
+/// A profile `name` of the Wayland demo with output `off` turned off.
+fn wayland_profile(dir: &Path, name: &str, off: usize, wl: &Snapshot) {
+    let mut layout = Layout::inferred(wl);
+    layout.turn_off(off).unwrap();
+    save(dir, name, &layout, wl);
 }
 
 /// The demo with every external monitor unplugged after the panel was turned off: the outputs
@@ -108,7 +127,7 @@ fn decide_takes_a_profile_that_fits() {
     let mut layout = Layout::inferred(&demo);
     layout.turn_off(ix(&layout, "HDMI-1-0")).unwrap();
     save(&dir, "desk", &layout, &demo);
-    let d = decide(&demo, &profiles(&dir));
+    let d = decide(&demo, &profiles(&dir, &demo));
     assert_eq!(d.profile.as_deref(), Some("desk"));
     assert!(!on(&d.layout, "HDMI-1-0"));
     assert_eq!(d.summary(), "desk fits.");
@@ -125,7 +144,7 @@ fn decide_takes_the_first_by_name_when_two_fit() {
     // Fits nothing: saved with one monitor less.
     let three = unplugged(&demo, "DP-1-3");
     save(&dir, "away", &Layout::inferred(&three), &three);
-    let d = decide(&demo, &profiles(&dir));
+    let d = decide(&demo, &profiles(&dir, &demo));
     assert_eq!(d.profile.as_deref(), Some("home"));
     assert_eq!(d.others, ["work"]);
     assert_eq!(d.summary(), "home fits. Also fits: work.");
@@ -180,9 +199,11 @@ fn decide_turns_on_a_panel_that_is_the_only_output_and_off() {
     let p = ix(&d.layout, "eDP-1");
     assert!(d.layout.is_enabled(p));
     assert_eq!(d.layout.rect(p), Rect::new(0, 0, 1920, 1080));
-    assert_eq!(
-        d.summary(),
-        "kanshi switches profiles on Wayland. Only eDP-1 is connected: turning it on."
+    assert!(
+        d.summary()
+            .ends_with("Only eDP-1 is connected: turning it on."),
+        "{}",
+        d.summary()
     );
     assert_valid(&d, &snap);
 }
@@ -196,9 +217,11 @@ fn decide_turns_the_panel_on_beside_hyprlands_fallback_head() {
     let p = ix(&d.layout, "eDP-1");
     assert!(d.layout.is_enabled(p));
     assert_eq!(d.layout.rect(p), Rect::new(0, 0, 1920, 1080));
-    assert_eq!(
-        d.summary(),
-        "kanshi switches profiles on Wayland. Only eDP-1 is connected: turning it on."
+    assert!(
+        d.summary()
+            .ends_with("Only eDP-1 is connected: turning it on."),
+        "{}",
+        d.summary()
     );
 }
 
@@ -252,7 +275,7 @@ fn decide_turns_the_panel_on_with_a_laptop_profile_and_against_one_that_leaves_i
         "DP-1-3",
     );
     save(&dir, "laptop", &Layout::from_snapshot(&alone).0, &alone);
-    let d = decide(&snap, &profiles(&dir));
+    let d = decide(&snap, &profiles(&dir, &snap));
     assert_eq!(d.profile.as_deref(), Some("laptop"));
     assert!(on(&d.layout, "eDP-1"));
     assert!(!on(&d.layout, "HDMI-1-0"));
@@ -262,24 +285,55 @@ fn decide_turns_the_panel_on_with_a_laptop_profile_and_against_one_that_leaves_i
     let dark = text.replace("--output eDP-1 --primary", "--output eDP-1 --off --primary");
     assert_ne!(dark, text);
     std::fs::write(dir.join("laptop.sh"), dark).unwrap();
-    let d = decide(&snap, &profiles(&dir));
+    let d = decide(&snap, &profiles(&dir, &snap));
     assert_eq!(d.profile.as_deref(), Some("laptop"));
     assert!(on(&d.layout, "eDP-1"), "{}", d.summary());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn decide_never_switches_profiles_on_wayland() {
+fn decide_takes_a_wlr_randr_profile_that_fits_on_wayland() {
     let wl = capture("wayland/demo.json");
-    let dir = scratch("wayland");
-    let mut layout = Layout::inferred(&wl);
-    layout.turn_off(1).unwrap();
-    save(&dir, "would-fit", &layout, &wl);
-    let stored = profiles(&dir);
-    assert!(stored[0].profile.fit(&wl).is_some(), "it would fit on X11");
-    let d = decide(&wl, &stored);
+    let dir = scratch("wayland-fits");
+    wayland_profile(&dir, "away", 1, &wl);
+    let d = decide(&wl, &profiles(&dir, &wl));
+    assert_eq!(d.profile.as_deref(), Some("away"));
+    assert!(!d.layout.is_enabled(1));
+    assert!(!d.layout.diff(&wl).is_empty());
+    assert_eq!(d.summary(), "away fits.");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn decide_passes_over_an_x11_script_on_wayland() {
+    let wl = capture("wayland/demo.json");
+    let dir = scratch("wayland-x11");
+    save_as(store(&dir, Kind::X11), "desk", &Layout::inferred(&wl), &wl);
+    assert_eq!(store(&dir, Kind::X11).fitting(&wl).unwrap().len(), 1);
+    let d = decide(&wl, &profiles(&dir, &wl));
     assert_eq!(d.profile, None);
-    assert!(d.layout.diff(&wl).is_empty(), "kanshi decides on Wayland");
+    assert_eq!(d.summary(), "No profile fits.");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn decide_takes_the_first_by_name_on_wayland_when_two_fit() {
+    let wl = capture("wayland/demo.json");
+    let dir = scratch("wayland-two");
+    wayland_profile(&dir, "other", 0, &wl);
+    wayland_profile(&dir, "away", 1, &wl);
+    let d = decide(&wl, &profiles(&dir, &wl));
+    assert_eq!(d.profile.as_deref(), Some("away"));
+    assert_eq!(d.others, ["other"]);
+    assert!(d.summary().starts_with("away fits. Also fits: other."));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_missing_directory_has_no_profiles() {
+    let dir = scratch("missing");
+    let wl = capture("wayland/demo.json");
+    assert!(profiles(&dir.join("none"), &wl).is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -420,5 +474,55 @@ fn a_failed_apply_reverts_and_the_loop_goes_on() {
         3,
         "the next change is acted on"
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_loop_acts_again_on_the_same_set_after_forget() {
+    let dir = scratch("forget");
+    let backend = FixtureBackend::demo();
+    let demo = backend.query().unwrap();
+    let three = unplugged(&demo, "DP-1-2");
+    backend.set_state(three.clone());
+    let mut w = watch(&dir);
+    w.step(&backend).unwrap();
+    w.step(&backend).unwrap();
+    assert_eq!(backend.applied().len(), 1);
+
+    backend.set_state(three);
+    for _ in 0..3 {
+        w.step(&backend).unwrap();
+    }
+    assert_eq!(backend.applied().len(), 1, "acted on this set already");
+
+    w.forget();
+    assert!(w.step(&backend).unwrap(), "forget: the set waits again");
+    assert_eq!(backend.applied().len(), 1, "not yet");
+    assert!(!w.step(&backend).unwrap(), "acted");
+    assert_eq!(backend.applied().len(), 2, "acted again after forget");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn act_applies_the_wlr_randr_profile_that_fits_on_wayland() {
+    let dir = scratch("act-wayland");
+    let backend = FixtureBackend::demo_wayland();
+    let wl = backend.query().unwrap();
+    wayland_profile(&dir, "away", 1, &wl);
+    watch(&dir).act(&backend, wl).unwrap();
+    assert_eq!(backend.applied().len(), 1);
+    let now = backend.query().unwrap();
+    assert!(now.outputs[1].active.is_none(), "the profile turned it off");
+    assert!(now.outputs[0].active.is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn act_without_a_layouts_directory_has_no_profiles() {
+    let dir = scratch("act-no-dir");
+    let backend = FixtureBackend::demo_wayland();
+    let wl = backend.query().unwrap();
+    watch(&dir.join("missing")).act(&backend, wl).unwrap();
+    assert!(backend.applied().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }

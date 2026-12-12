@@ -14,9 +14,9 @@ pub struct Config {
     pub revert_seconds: u64,
     /// Pixels per Alt-direction nudge.
     pub nudge_step: i32,
-    /// Where profiles live on X11.
+    /// Where profiles live, on X11 and on Wayland.
     pub layouts_dir: String,
-    /// The kanshi config, where profiles live on Wayland; unset, the one kanshi reads.
+    /// kanshi's config, for the apply through kanshi; unset, the one kanshi reads.
     pub kanshi_config: Option<String>,
     pub animations: bool,
     /// The focus letters: left, down, up, right.
